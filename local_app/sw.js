@@ -3,7 +3,7 @@
  * アセットキャッシュによる完全オフライン対応
  */
 
-const CACHE_NAME = 'tana-v1.0.0-1796473166';
+const CACHE_NAME = 'tana-v1.0.0-1796506438';
 
 const PRECACHE_ASSETS = [
     '/',
@@ -20,11 +20,26 @@ const PRECACHE_ASSETS = [
     '/icons/apple-touch-icon.png',
     '/icons/favicon-32.png',
     '/icons/favicon-16.png',
-    '/notify.html',
     '/manual.html',
     '/promotion.html',
     '/usecases_showcase.html'
 ];
+
+const CACHE_PREFIX = 'tana-';
+
+// 常にネットワークから取る（お知らせは変化を見るため、サンプルは毎回最新を検証するため）
+const NETWORK_ONLY_PATHS = ['/notify.html', '/sample_data.json'];
+
+/**
+ * キャッシュに入れてよい要求か。同じオリジンで、クエリが無く、ネットワーク専用でないものだけ
+ * （クエリ付きの URL を入れると、お知らせの確認 ?_t= のたびにキャッシュが増え続ける）
+ */
+function isCacheable(request) {
+    const url = new URL(request.url);
+    if (url.origin !== self.location.origin) return false;
+    if (url.search) return false;
+    return !NETWORK_ONLY_PATHS.includes(url.pathname);
+}
 
 self.addEventListener('install', (event) => {
     event.waitUntil(
@@ -36,8 +51,9 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys()
+            // 自分（tana-）の古いキャッシュだけを消す。同じオリジンの他のキャッシュには触らない
             .then((keys) => Promise.all(
-                keys.filter((key) => key !== CACHE_NAME)
+                keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
                     .map((key) => caches.delete(key))
             ))
             .then(() => self.clients.claim())
@@ -54,6 +70,16 @@ self.addEventListener('fetch', (event) => {
     if (event.request.method !== 'GET') {
         return;
     }
+    if (!isCacheable(event.request)) {
+        const url = new URL(event.request.url);
+        // ?tab= などクエリ付きで開いた画面は、オフラインならキャッシュの index.html を返す（保存はしない）
+        if (event.request.mode === 'navigate' && url.origin === self.location.origin
+            && !NETWORK_ONLY_PATHS.includes(url.pathname)) {
+            event.respondWith(fetch(event.request).catch(() => caches.match('/index.html')));
+        }
+        // それ以外はブラウザに任せる（キャッシュを読まず、書かない）
+        return;
+    }
 
     event.respondWith(
         caches.match(event.request)
@@ -62,13 +88,14 @@ self.addEventListener('fetch', (event) => {
                     return cached;
                 }
                 return fetch(event.request).then((response) => {
-                    if (!response || response.status !== 200 || response.type === 'opaque') {
+                    if (!response || response.status !== 200 || response.type !== 'basic') {
                         return response;
                     }
                     const responseClone = response.clone();
-                    caches.open(CACHE_NAME).then((cache) => {
-                        cache.put(event.request, responseClone);
-                    });
+                    // 保存が終わるまで Service Worker を止めない
+                    event.waitUntil(
+                        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone))
+                    );
                     return response;
                 });
             })
@@ -76,6 +103,7 @@ self.addEventListener('fetch', (event) => {
                 if (event.request.destination === 'document') {
                     return caches.match('/index.html');
                 }
+                return Response.error();
             })
     );
 });

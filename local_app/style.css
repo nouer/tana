@@ -67,6 +67,11 @@ img {
     display: block;
 }
 
+/* hidden 属性は常に優先する（img の display:block や .text-btn の inline-flex で、隠したはずの要素が出ない） */
+[hidden] {
+    display: none !important;
+}
+
 ul, ol {
     list-style: none;
 }
@@ -1792,6 +1797,7 @@ select {
     color: var(--text);
     margin-bottom: 16px;
     line-height: 1.6;
+    white-space: pre-line; /* 確認文の改行（インポート内容の一覧など）を出す */
 }
 
 /* --- 24. Scan Overlay --- */
@@ -2228,6 +2234,15 @@ select {
     font-weight: 600;
     background: var(--danger-bg);
     color: var(--danger);
+}
+
+/* 期限レポートの行（tr）。バッジ用の .expiry-* を tr に付けると inline-block になって行が崩れるので、行は別のクラスにする */
+.expiry-row-expired td {
+    background: var(--danger-bg);
+}
+
+.expiry-row-warning td {
+    background: var(--warning-bg);
 }
 
 /* Expiry badge variants (used in report table) */

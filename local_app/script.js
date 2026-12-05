@@ -38,6 +38,82 @@ let _pendingNotificationHash = null;
 let _toastTimer = null;
 let scanSoundEnabled = true;
 let defaultTransactionType = 'receive';
+/** 在庫設定の期限アラート日数（商品に日数が無いときに使う） */
+let defaultExpiryAlertDays = 30;
+/** 商品詳細で開いている商品の id */
+let detailProductId = null;
+/** 連打で同じ保存を2回走らせないための印 */
+const busyActions = new Set();
+/** 一覧の描画の世代（後から終わった古い描画で新しい一覧を上書きしない） */
+const renderGenerations = {};
+
+/** タブ・サブタブの名前（URL や設定から来た値はこの中だけ受け付ける） */
+const TAB_NAMES = ['dashboard', 'products', 'transactions', 'inventory', 'reports', 'settings'];
+const SUB_TAB_NAMES = {
+    transactions: ['receive', 'use', 'sell', 'history'],
+    reports: ['report-stock', 'report-history', 'report-expiry', 'report-variance'],
+};
+/** 初回起動を済ませた印（全削除の後にサンプルを戻さない） */
+const INITIALIZED_KEY = 'app_initialized';
+
+function esc(value) {
+    return window.TanaCalc.escapeHtml(value);
+}
+
+/** 数として表示する（数でない値は 0。文字列を HTML に混ぜない） */
+function num(value) {
+    return (typeof value === 'number' && Number.isFinite(value)) ? value : 0;
+}
+
+/** 描画を始める。戻り値の関数が false なら、より新しい描画が始まっている */
+function beginRender(key) {
+    const gen = (renderGenerations[key] || 0) + 1;
+    renderGenerations[key] = gen;
+    return () => renderGenerations[key] === gen;
+}
+
+/**
+ * 同じ操作を同時に1つだけ走らせる（連打・二重クリックの防止）
+ * @param {string} key
+ * @param {Function} fn - async
+ * @param {HTMLElement} [button] - 処理中は押せなくする
+ */
+async function runExclusive(key, fn, button) {
+    if (busyActions.has(key)) return undefined;
+    busyActions.add(key);
+    if (button) button.disabled = true;
+    try {
+        return await fn();
+    } finally {
+        busyActions.delete(key);
+        if (button) button.disabled = false;
+    }
+}
+
+/** 写真を img に入れる（src はプロパティで入れ、表示してよい data URL だけ） */
+function setImagePhoto(img, photo) {
+    if (!img) return false;
+    if (window.TanaCalc.isSafePhotoDataUrl(photo)) {
+        img.src = photo;
+        img.hidden = false;
+        return true;
+    }
+    img.removeAttribute('src');
+    img.hidden = true;
+    return false;
+}
+
+/** 描いた HTML の中の写真の枠に、写真をプロパティで入れる */
+function fillPhotos(container, photoById) {
+    container.querySelectorAll('img[data-photo-key]').forEach(img => {
+        const photo = photoById.get(img.dataset.photoKey);
+        if (window.TanaCalc.isSafePhotoDataUrl(photo)) {
+            img.src = photo;
+        } else {
+            img.replaceWith(Object.assign(document.createElement('div'), { className: img.className + ' product-thumb-placeholder' }));
+        }
+    });
+}
 
 // =============================================================================
 // 3. IndexedDB Setup
@@ -45,18 +121,25 @@ let defaultTransactionType = 'receive';
 
 function openDB() {
     return new Promise((resolve, reject) => {
-        const request = indexedDB.open('TanaDB', 1);
+        // v2: 商品コードの索引を「一意でない」に変えた（削除済みの商品のコードで新規登録できるように。
+        //     有効な商品どうしの重複は保存のトランザクションの中で確かめる）
+        const request = indexedDB.open('TanaDB', 2);
         request.onupgradeneeded = (e) => {
             const database = e.target.result;
+            const upgradeTx = e.target.transaction;
             // products store
             if (!database.objectStoreNames.contains('products')) {
                 const store = database.createObjectStore('products', { keyPath: 'id' });
-                store.createIndex('productCode', 'productCode', { unique: true });
+                store.createIndex('productCode', 'productCode', { unique: false });
                 store.createIndex('janCode', 'janCode', { unique: false });
                 store.createIndex('name', 'name', { unique: false });
                 store.createIndex('nameKana', 'nameKana', { unique: false });
                 store.createIndex('category', 'category', { unique: false });
                 store.createIndex('isActive', 'isActive', { unique: false });
+            } else if (e.oldVersion < 2) {
+                const store = upgradeTx.objectStore('products');
+                if (store.indexNames.contains('productCode')) store.deleteIndex('productCode');
+                store.createIndex('productCode', 'productCode', { unique: false });
             }
             // stock_transactions store
             if (!database.objectStoreNames.contains('stock_transactions')) {
@@ -78,8 +161,17 @@ function openDB() {
                 database.createObjectStore('app_settings', { keyPath: 'id' });
             }
         };
-        request.onsuccess = (e) => resolve(e.target.result);
+        request.onsuccess = (e) => {
+            const database = e.target.result;
+            // 別のタブで新しい版が開かれたら、こちらは閉じて再読み込みを促す（相手の版上げを止めない）
+            database.onversionchange = () => {
+                database.close();
+                showToast('新しい版が別のタブで開かれました。再読み込みしてください', 'error');
+            };
+            resolve(database);
+        };
         request.onerror = (e) => reject(e.target.error);
+        request.onblocked = () => showToast('別のタブを閉じてから再読み込みしてください', 'error');
     });
 }
 
@@ -87,24 +179,56 @@ function openDB() {
 // 4. Generic CRUD Helpers
 // =============================================================================
 
-function dbAdd(storeName, data) {
+/**
+ * 書き込みのトランザクションを1つ開き、完了（oncomplete）で解決する。
+ * enqueue(tx, ctx) の中で要求を積む。読み取り→確認→書き込みを同じトランザクションで行うときは、
+ * 要求の onsuccess を ctx.guard() で包み、続けられないときは ctx.abort(new Error('…')) で取り消す
+ * （取り消したときは、その Error で reject する）。
+ * @param {string|string[]} storeNames
+ * @param {Function} enqueue - (tx, ctx) => result
+ * @returns {Promise<*>} enqueue の戻り値か ctx.result
+ */
+function runWriteTx(storeNames, enqueue) {
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
-        const store = tx.objectStore(storeName);
-        const request = store.add(data);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
+        let settled = false;
+        let abortError = null;
+        const tx = db.transaction(storeNames, 'readwrite');
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(abortError || err || new Error('保存が中断されました'));
+        };
+        const ctx = {
+            result: undefined,
+            abort(err) {
+                if (!abortError) abortError = err;
+                try { tx.abort(); } catch (e) { /* 既に終わっている */ }
+            },
+            guard(fn) {
+                return (event) => {
+                    try { fn(event); } catch (err) { ctx.abort(err); }
+                };
+            },
+        };
+        tx.oncomplete = () => { if (!settled) { settled = true; resolve(ctx.result); } };
+        tx.onabort = () => fail(tx.error);
+        tx.onerror = (event) => fail(event.target.error);
+        try {
+            const r = enqueue(tx, ctx);
+            if (r !== undefined) ctx.result = r;
+        } catch (err) {
+            ctx.abort(err);
+            fail(err);
+        }
     });
 }
 
+function dbAdd(storeName, data) {
+    return runWriteTx(storeName, (tx) => { tx.objectStore(storeName).add(data); return data.id; });
+}
+
 function dbUpdate(storeName, data) {
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
-        const store = tx.objectStore(storeName);
-        const request = store.put(data);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-    });
+    return runWriteTx(storeName, (tx) => { tx.objectStore(storeName).put(data); return data.id; });
 }
 
 function dbGet(storeName, id) {
@@ -128,23 +252,11 @@ function dbGetAll(storeName) {
 }
 
 function dbDelete(storeName, id) {
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
-        const store = tx.objectStore(storeName);
-        const request = store.delete(id);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-    });
+    return runWriteTx(storeName, (tx) => { tx.objectStore(storeName).delete(id); });
 }
 
 function dbClear(storeName) {
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
-        const store = tx.objectStore(storeName);
-        const request = store.clear();
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-    });
+    return runWriteTx(storeName, (tx) => { tx.objectStore(storeName).clear(); });
 }
 
 function dbGetByIndex(storeName, indexName, value) {
@@ -196,7 +308,19 @@ function initToast() {
 // 7. Confirm Dialog
 // =============================================================================
 
-function showConfirm(message) {
+/** 開いている確認ダイアログを閉じる関数（新しいダイアログを開く前に、古いほうを「キャンセル」で閉じる） */
+let closeActiveDialog = null;
+
+/**
+ * 確認ダイアログ。開いているダイアログがあれば、それをキャンセル扱いで閉じてから開く
+ * （OK に処理を足し続けて、1回の OK で2つの処理が走ることを防ぐ）
+ * @param {string} message
+ * @param {object} [opts] - {withInput: true} で「削除」の入力欄つき。戻り値は入力した文字列（キャンセルは null）
+ * @returns {Promise<boolean|string|null>}
+ */
+function showConfirm(message, opts) {
+    const withInput = !!(opts && opts.withInput);
+    if (closeActiveDialog) closeActiveDialog();
     return new Promise((resolve) => {
         const dialog = document.getElementById('confirm-dialog');
         const messageEl = document.getElementById('confirm-message');
@@ -204,33 +328,43 @@ function showConfirm(message) {
         const cancelBtn = document.getElementById('confirm-cancel-btn');
 
         if (!dialog || !messageEl) {
-            resolve(window.confirm(message));
+            if (withInput) resolve(window.prompt(message));
+            else resolve(window.confirm(message));
             return;
         }
 
         messageEl.textContent = message;
+        if (withInput) {
+            messageEl.appendChild(document.createElement('br'));
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.id = 'confirm-delete-input';
+            input.className = 'form-input';
+            input.placeholder = '削除';
+            messageEl.appendChild(input);
+        }
         dialog.hidden = false;
 
-        confirmResolve = resolve;
-
-        const handleOk = () => {
-            cleanup();
-            dialog.hidden = true;
-            resolve(true);
-        };
-
-        const handleCancel = () => {
-            cleanup();
-            dialog.hidden = true;
-            resolve(false);
-        };
-
-        function cleanup() {
+        const finish = (value) => {
             okBtn.removeEventListener('click', handleOk);
             cancelBtn.removeEventListener('click', handleCancel);
+            dialog.hidden = true;
+            closeActiveDialog = null;
             confirmResolve = null;
-        }
+            resolve(value);
+        };
+        const handleOk = () => {
+            if (withInput) {
+                const input = document.getElementById('confirm-delete-input');
+                finish(input ? input.value.trim() : '');
+            } else {
+                finish(true);
+            }
+        };
+        const handleCancel = () => finish(withInput ? null : false);
 
+        closeActiveDialog = handleCancel;
+        confirmResolve = resolve;
         okBtn.addEventListener('click', handleOk);
         cancelBtn.addEventListener('click', handleCancel);
     });
@@ -241,6 +375,7 @@ function showConfirm(message) {
 // =============================================================================
 
 function switchTab(tabName) {
+    if (!TAB_NAMES.includes(tabName)) tabName = 'dashboard';
     currentTab = tabName;
 
     // Hide all tab contents
@@ -291,37 +426,45 @@ function switchTab(tabName) {
     window.history.replaceState({}, '', url);
 }
 
+/**
+ * サブタブの表示を切り替える（表示だけ。読み込みは呼ぶ側が行う）
+ * @returns {string} 実際に表示したサブタブ名（知らない名前は先頭のサブタブにする）
+ */
+/**
+ * サブタブを切り替え、その中身を読み込む（レポート・取引履歴）。
+ * 表示だけを替えたいとき（読み込みの処理の中から呼ぶとき）は showSubTab を使う
+ * @returns {string} 実際に表示したサブタブ名
+ */
 function switchSubTab(parentTab, subTabName) {
+    const shown = showSubTab(parentTab, subTabName);
+    if (parentTab === 'reports') {
+        loadReports(shown);
+    } else if (parentTab === 'transactions' && shown === 'history') {
+        loadTransactionHistory();
+    }
+    return shown;
+}
+
+/** サブタブの表示だけを替える。名前は許可リストで確かめる */
+function showSubTab(parentTab, subTabName) {
+    const allowed = SUB_TAB_NAMES[parentTab] || [];
+    if (!allowed.includes(subTabName)) subTabName = allowed[0];
     currentSubTab[parentTab] = subTabName;
 
-    // Hide all sub-tab contents within the parent tab
     const parentEl = document.getElementById('tab-' + parentTab);
     if (parentEl) {
         parentEl.querySelectorAll('.subtab-content').forEach(el => {
             el.hidden = true;
         });
-
-        // Show target sub-tab
-        const targetSubTab = parentEl.querySelector('#subtab-' + subTabName);
+        const targetSubTab = document.getElementById('subtab-' + subTabName);
         if (targetSubTab) {
             targetSubTab.hidden = false;
         }
-
-        // Update sub-tab button active states
         parentEl.querySelectorAll('.sub-tab-nav button').forEach(btn => {
-            if (btn.dataset.subtab === subTabName) {
-                btn.classList.add('active');
-            } else {
-                btn.classList.remove('active');
-            }
+            btn.classList.toggle('active', btn.dataset.subtab === subTabName);
         });
     }
-
-    // Load sub-tab data (only when called directly, not from loadReports/loadTransactionTab)
-    if (parentTab === 'reports' && !switchSubTab._loading) {
-        switchSubTab._loading = true;
-        loadReports(subTabName).finally(() => { switchSubTab._loading = false; });
-    }
+    return subTabName;
 }
 
 // =============================================================================
@@ -329,9 +472,11 @@ function switchSubTab(parentTab, subTabName) {
 // =============================================================================
 
 async function loadProducts() {
+    const isCurrent = beginRender('products');
     const products = await dbGetAll('products');
-    const activeProducts = products.filter(p => p.isActive !== false);
     const transactions = await dbGetAll('stock_transactions');
+    if (!isCurrent()) return;
+    const activeProducts = products.filter(p => p.isActive !== false);
 
     // Get search and filter values
     const searchInput = document.getElementById('product-search');
@@ -339,21 +484,17 @@ async function loadProducts() {
     const searchQuery = searchInput ? searchInput.value.trim().toLowerCase() : '';
     const categoryValue = categoryFilter ? categoryFilter.value : '';
 
-    // Calculate stock for each product
-    const stockMap = {};
-    transactions.forEach(tx => {
-        if (!stockMap[tx.productId]) stockMap[tx.productId] = 0;
-        stockMap[tx.productId] += tx.quantity;
-    });
+    const stockMap = window.TanaCalc.buildStockMap(transactions);
+    const lower = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
 
     // Apply filters
     let filtered = activeProducts;
     if (searchQuery) {
         filtered = filtered.filter(p =>
-            (p.name && p.name.toLowerCase().includes(searchQuery)) ||
-            (p.nameKana && p.nameKana.toLowerCase().includes(searchQuery)) ||
-            (p.productCode && p.productCode.toLowerCase().includes(searchQuery)) ||
-            (p.janCode && p.janCode.toLowerCase().includes(searchQuery))
+            lower(p.name).includes(searchQuery) ||
+            lower(p.nameKana).includes(searchQuery) ||
+            lower(p.productCode).includes(searchQuery) ||
+            lower(p.janCode).includes(searchQuery)
         );
     }
     if (categoryValue) {
@@ -362,13 +503,13 @@ async function loadProducts() {
 
     // Update category filter options
     if (categoryFilter) {
-        const categories = [...new Set(activeProducts.map(p => p.category).filter(Boolean))];
+        const categories = [...new Set(activeProducts.map(p => p.category).filter(c => typeof c === 'string' && c))];
         const currentValue = categoryFilter.value;
         categoryFilter.innerHTML = '<option value="">全カテゴリ</option>';
         categories.sort().forEach(cat => {
             const option = document.createElement('option');
             option.value = cat;
-            option.textContent = TanaCalc ? TanaCalc.getCategoryLabel(cat) : cat;
+            option.textContent = window.TanaCalc.getCategoryLabel(cat);
             categoryFilter.appendChild(option);
         });
         categoryFilter.value = currentValue;
@@ -378,52 +519,58 @@ async function loadProducts() {
     const listEl = document.getElementById('product-list');
     if (!listEl) return;
 
+    const countEl = document.getElementById('product-count');
+    if (countEl) {
+        countEl.textContent = filtered.length + ' 件';
+    }
+
     if (filtered.length === 0) {
         listEl.innerHTML = '<div class="empty-state"><p>商品が見つかりません</p></div>';
         return;
     }
 
     // Sort by name
-    filtered.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ja'));
+    filtered.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ja'));
 
+    const photoById = new Map();
     let html = '';
-    filtered.forEach(product => {
+    filtered.forEach((product, i) => {
         const stock = stockMap[product.id] || 0;
-        html += renderProductCard(product, stock);
+        photoById.set(String(i), product.photo);
+        html += renderProductCard(product, stock, String(i));
     });
     listEl.innerHTML = html;
-
-    // Update product count
-    const countEl = document.getElementById('product-count');
-    if (countEl) {
-        countEl.textContent = filtered.length + ' 件';
-    }
+    fillPhotos(listEl, photoById);
 }
 
-function renderProductCard(product, stock) {
+/**
+ * 商品カードの HTML。値はすべて escape し、写真は描いた後にプロパティで入れる（fillPhotos）
+ * @param {object} product
+ * @param {number} stock
+ * @param {string} photoKey - fillPhotos で写真を引く鍵
+ */
+function renderProductCard(product, stock, photoKey) {
     const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
     const name = esc(product.name || '');
-    const category = esc(product.category || '');
     const code = esc(product.productCode || '');
     const unit = esc(product.unit || '');
-    const minStock = product.minStock || 0;
+    const minStock = num(product.minStock);
+    const stockValue = num(stock);
 
     let stockClass = 'stock-ok';
-    if (stock <= 0) {
+    if (stockValue <= 0) {
         stockClass = 'stock-out';
-    } else if (stock <= minStock) {
+    } else if (stockValue <= minStock) {
         stockClass = 'stock-low';
     }
 
-    const categoryLabel = TanaCalc ? esc(TanaCalc.getCategoryLabel(product.category)) : category;
+    const categoryLabel = esc(TanaCalc.getCategoryLabel(product.category));
 
-    const photoHtml = product.photo
-        ? '<img src="' + product.photo + '" alt="' + name + '" class="product-thumb" />'
+    const photoHtml = TanaCalc.isSafePhotoDataUrl(product.photo)
+        ? '<img alt="' + name + '" class="product-thumb" data-photo-key="' + esc(photoKey) + '" />'
         : '<div class="product-thumb product-thumb-placeholder"></div>';
 
-    return '<div class="product-card" data-id="' + product.id + '" onclick="showProductDetail(\'' + product.id + '\')">'
+    return '<div class="product-card" data-action="show-product" data-id="' + esc(product.id) + '">'
         + '<div class="product-card-photo">' + photoHtml + '</div>'
         + '<div class="product-card-info">'
         + '<div class="product-card-name">' + name + '</div>'
@@ -431,7 +578,7 @@ function renderProductCard(product, stock) {
         + '<div class="product-card-code">' + code + '</div>'
         + '</div>'
         + '<div class="product-card-stock">'
-        + '<span class="stock-badge ' + stockClass + '">' + stock + ' ' + unit + '</span>'
+        + '<span class="stock-badge ' + stockClass + '">' + stockValue + ' ' + unit + '</span>'
         + '</div>'
         + '</div>';
 }
@@ -448,16 +595,19 @@ function openProductForm(productId) {
     // Reset form
     form.reset();
     clearPhoto();
+    const codeField = document.getElementById('product-code');
+    const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        // 0 も値として入れる（|| '' だと 0 が空になる）
+        if (el) el.value = (val === undefined || val === null) ? '' : val;
+    };
 
     if (editingProductId) {
         // Edit mode: load product data
         titleEl.textContent = '商品編集';
+        const openedFor = editingProductId;
         dbGet('products', editingProductId).then(product => {
-            if (!product) return;
-            const setVal = (id, val) => {
-                const el = document.getElementById(id);
-                if (el) el.value = val || '';
-            };
+            if (!product || editingProductId !== openedFor) return;
             setVal('product-code', product.productCode);
             setVal('product-name', product.name);
             setVal('product-name-kana', product.nameKana);
@@ -471,34 +621,38 @@ function openProductForm(productId) {
             setVal('product-cost-price', product.costPrice);
 
             const trackExpiryEl = document.getElementById('product-track-expiry');
-            if (trackExpiryEl) trackExpiryEl.checked = product.trackExpiry || false;
+            if (trackExpiryEl) trackExpiryEl.checked = product.trackExpiry === true;
 
-            setVal('product-expiry-alert-days', product.expiryAlertDays || 30);
+            const resolvedDays = window.TanaCalc.resolveExpiryAlertDays(product, defaultExpiryAlertDays);
+            setVal('product-expiry-alert-days', resolvedDays);
+            formExpiryDays = { shown: String(resolvedDays), own: Number.isInteger(product.expiryAlertDays) };
             const expiryGroup = document.getElementById('expiry-alert-days-group');
-            if (expiryGroup) expiryGroup.hidden = !product.trackExpiry;
+            if (expiryGroup) expiryGroup.hidden = product.trackExpiry !== true;
 
-            // Show photo preview if exists
-            if (product.photo) {
-                const preview = document.getElementById('photo-preview');
-                if (preview) {
-                    preview.src = product.photo;
-                    preview.hidden = false;
-                }
-                const clearBtn = document.getElementById('clear-photo-btn');
-                if (clearBtn) clearBtn.hidden = false;
-            }
+            setPhotoPreview(product.photo);
 
             // Make product code field read-only in edit mode
-            const codeField = document.getElementById('product-code');
             if (codeField) codeField.readOnly = true;
+        }).catch(err => {
+            console.error('Failed to load product:', err);
+            showToast('商品の読み込みに失敗しました', 'error');
         });
     } else {
-        // New mode: auto-generate product code
+        // New mode: 既存の P-NNNN の最大値＋1（1回だけ数える）
         titleEl.textContent = '商品登録';
-        const codeField = document.getElementById('product-code');
+        setVal('product-expiry-alert-days', defaultExpiryAlertDays);
+        formExpiryDays = { shown: String(defaultExpiryAlertDays), own: false };
         if (codeField) {
-            codeField.value = 'P' + Date.now().toString().slice(-8);
+            codeField.value = '';
             codeField.readOnly = false;
+            dbGetAll('products').then(products => {
+                if (editingProductId !== null || overlay.hidden || codeField.value !== '') return;
+                try {
+                    codeField.value = window.TanaCalc.generateProductCode(products.map(p => p.productCode));
+                } catch (err) {
+                    showToast(err.message + '。商品コードを入力してください', 'error');
+                }
+            }).catch(err => console.error('Failed to generate product code:', err));
         }
     }
 
@@ -511,83 +665,124 @@ function closeProductForm() {
     editingProductId = null;
 }
 
-async function saveProduct() {
-    const TanaCalc = window.TanaCalc;
+/**
+ * 数の入力欄を読む。空は emptyValue、整数でなければ error
+ * @returns {{value?: number, error?: string}}
+ */
+function readIntField(id, label, emptyValue, max) {
+    const el = document.getElementById(id);
+    const raw = el ? el.value.trim() : '';
+    if (raw === '') return { value: emptyValue };
+    if (!/^\d+$/.test(raw) || Number(raw) > max) {
+        return { error: label + 'は0〜' + max + 'の整数で入力してください' };
+    }
+    return { value: Number(raw) };
+}
 
+function readProductForm() {
+    const TanaCalc = window.TanaCalc;
     const getValue = (id) => {
         const el = document.getElementById(id);
         return el ? el.value.trim() : '';
     };
+    const minStock = readIntField('product-min-stock', '最低在庫数', 0, TanaCalc.MAX_QUANTITY);
+    const defaultPrice = readIntField('product-default-price', '販売価格', 0, TanaCalc.MAX_AMOUNT);
+    const costPrice = readIntField('product-cost-price', '仕入価格', 0, TanaCalc.MAX_AMOUNT);
+    const alertDays = readIntField('product-expiry-alert-days', '期限アラート日数', defaultExpiryAlertDays, TanaCalc.MAX_EXPIRY_ALERT_DAYS);
+    const firstError = [minStock, defaultPrice, costPrice, alertDays].find(r => r.error);
+    if (firstError) return { error: firstError.error };
+    // 自前の日数を持たない商品で、欄が開いたときの値（＝既定）のままなら書き込まない（既定の変更に追従させる）
+    const daysEl = document.getElementById('product-expiry-alert-days');
+    const daysUntouched = !formExpiryDays.own && daysEl && daysEl.value.trim() === formExpiryDays.shown;
 
-    const productData = {
-        productCode: getValue('product-code'),
-        name: getValue('product-name'),
-        nameKana: getValue('product-name-kana'),
-        janCode: getValue('product-jan-code'),
-        category: getValue('product-category'),
-        unit: getValue('product-unit') || '個',
-        minStock: parseInt(getValue('product-min-stock')) || 0,
-        notes: getValue('product-notes'),
-        supplier: getValue('product-supplier'),
-        defaultPrice: parseFloat(getValue('product-default-price')) || 0,
-        costPrice: parseFloat(getValue('product-cost-price')) || 0,
-        trackExpiry: document.getElementById('product-track-expiry')
-            ? document.getElementById('product-track-expiry').checked
-            : false,
-        expiryAlertDays: parseInt(getValue('product-expiry-alert-days')) || 30,
-        isActive: true,
+    const trackExpiryEl = document.getElementById('product-track-expiry');
+    return {
+        data: {
+            productCode: getValue('product-code'),
+            name: getValue('product-name'),
+            nameKana: getValue('product-name-kana'),
+            janCode: getValue('product-jan-code'),
+            category: getValue('product-category'),
+            unit: getValue('product-unit') || '個',
+            minStock: minStock.value,
+            notes: getValue('product-notes'),
+            supplier: getValue('product-supplier'),
+            defaultPrice: defaultPrice.value,
+            costPrice: costPrice.value,
+            trackExpiry: trackExpiryEl ? trackExpiryEl.checked : false,
+            expiryAlertDays: daysUntouched ? undefined : alertDays.value,
+            photo: currentPhotoData,
+            isActive: true,
+        },
     };
+}
 
-    // Validate
-    if (TanaCalc && TanaCalc.validateProduct) {
-        const result = TanaCalc.validateProduct(productData);
-        if (result && !result.valid) {
-            showToast(result.errors[0], 'error');
-            return;
-        }
+/**
+ * 商品を保存する。商品コードの重複（有効な商品どうし）と、編集中の商品が別のタブで消えていないかを、
+ * 書き込みと同じトランザクションの中で確かめる
+ */
+async function saveProduct() {
+    const form = readProductForm();
+    if (form.error) {
+        showToast(form.error, 'error');
+        return;
+    }
+    const productData = form.data;
+    const result = window.TanaCalc.validateProduct(productData);
+    if (!result.valid) {
+        showToast(result.errors[0], 'error');
+        return;
     }
 
-    // Process photo
-    const preview = document.getElementById('photo-preview');
-    if (preview && preview.src && !preview.hidden) {
-        productData.photo = preview.src;
-    } else {
-        productData.photo = '';
-    }
-
-    try {
-        if (editingProductId) {
-            // Update existing product
-            const existing = await dbGet('products', editingProductId);
-            if (existing) {
-                Object.assign(existing, productData);
-                existing.updatedAt = new Date().toISOString();
-                await dbUpdate('products', existing);
-                showToast('商品を更新しました', 'success');
+    const editingId = editingProductId;
+    const btn = document.getElementById('save-product-btn');
+    await runExclusive('save-product', async () => {
+        try {
+            const now = new Date().toISOString();
+            await runWriteTx('products', (tx, ctx) => {
+                const store = tx.objectStore('products');
+                const write = (existing) => {
+                    const sameCode = store.index('productCode').getAll(productData.productCode);
+                    sameCode.onsuccess = ctx.guard(() => {
+                        const selfId = existing ? existing.id : null;
+                        if (productData.productCode !== '' && sameCode.result.some(p => p.id !== selfId && p.isActive !== false)) {
+                            throw new Error('その商品コードは既に使用されています');
+                        }
+                        if (existing) {
+                            store.put({ ...existing, ...productData, updatedAt: now });
+                        } else {
+                            store.add({ ...productData, id: generateId(), createdAt: now, updatedAt: now });
+                        }
+                    });
+                };
+                if (editingId) {
+                    const getReq = store.get(editingId);
+                    getReq.onsuccess = ctx.guard(() => {
+                        const existing = getReq.result;
+                        if (!existing || existing.isActive === false) {
+                            throw new Error('この商品は削除されています');
+                        }
+                        write(existing);
+                    });
+                } else {
+                    write(null);
+                }
+            });
+            showToast(editingId ? '商品を更新しました' : '商品を登録しました', 'success');
+            closeProductForm();
+            await loadProducts();
+            if (currentTab === 'transactions') {
+                await populateProductDropdowns();
             }
-        } else {
-            // Add new product
-            productData.id = generateId();
-            productData.createdAt = new Date().toISOString();
-            productData.updatedAt = new Date().toISOString();
-            await dbAdd('products', productData);
-            showToast('商品を登録しました', 'success');
+        } catch (err) {
+            console.error('Failed to save product:', err);
+            if (err && err.name === 'ConstraintError') {
+                showToast('その商品コードは既に使用されています', 'error');
+            } else {
+                showToast((err && err.message && !err.name.match(/^(Unknown|Abort|Data|Transaction)/)) ? err.message : '保存に失敗しました', 'error');
+            }
         }
-
-        closeProductForm();
-        await loadProducts();
-        // Rebuild transaction product dropdowns if on transaction tab
-        if (currentTab === 'transactions') {
-            await populateProductDropdowns();
-        }
-    } catch (err) {
-        console.error('Failed to save product:', err);
-        if (err.name === 'ConstraintError') {
-            showToast('その商品コードは既に使用されています', 'error');
-        } else {
-            showToast('保存に失敗しました', 'error');
-        }
-    }
+    }, btn);
 }
 
 async function showProductDetail(productId) {
@@ -596,23 +791,26 @@ async function showProductDetail(productId) {
         showToast('商品が見つかりません', 'error');
         return;
     }
+    if (product.isActive === false) {
+        // 編集・削除のボタンが付いた画面は開かない（保存しても「削除されています」になるだけ）
+        showToast('削除された商品です', 'info');
+        return;
+    }
 
     const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
 
-    // Calculate current stock
     const transactions = await dbGetByIndex('stock_transactions', 'productId', productId);
-    const stock = transactions.reduce((sum, tx) => sum + tx.quantity, 0);
+    const stock = TanaCalc.calculateCurrentStock(transactions);
 
     const overlay = document.getElementById('product-detail-overlay');
     const content = document.getElementById('product-detail-info');
     if (!overlay || !content) return;
 
-    const photoHtml = product.photo
-        ? '<img src="' + product.photo + '" alt="' + esc(product.name) + '" class="product-detail-photo" />'
+    const photoHtml = TanaCalc.isSafePhotoDataUrl(product.photo)
+        ? '<img alt="' + esc(product.name) + '" class="product-detail-photo" data-photo-key="detail" />'
         : '<div class="product-detail-photo product-thumb-placeholder"></div>';
 
-    const minStock = product.minStock || 0;
+    const minStock = num(product.minStock);
     let stockClass = 'stock-ok';
     if (stock <= 0) {
         stockClass = 'stock-out';
@@ -620,9 +818,10 @@ async function showProductDetail(productId) {
         stockClass = 'stock-low';
     }
 
-    const categoryLabel = TanaCalc ? TanaCalc.getCategoryLabel(product.category) : (product.category || '');
+    const categoryLabel = TanaCalc.getCategoryLabel(product.category);
+    const yen = (v) => (num(v) ? num(v).toLocaleString() + ' 円' : '-');
 
-    let html = '<div class="product-detail">'
+    const html = '<div class="product-detail">'
         + photoHtml
         + '<h2>' + esc(product.name) + '</h2>'
         + (product.nameKana ? '<p class="detail-kana">' + esc(product.nameKana) + '</p>' : '')
@@ -633,60 +832,77 @@ async function showProductDetail(productId) {
         + '<tr><th>単位</th><td>' + esc(product.unit || '個') + '</td></tr>'
         + '<tr><th>最低在庫数</th><td>' + minStock + '</td></tr>'
         + '<tr><th>仕入先</th><td>' + esc(product.supplier || '') + '</td></tr>'
-        + '<tr><th>販売価格</th><td>' + (product.defaultPrice ? product.defaultPrice.toLocaleString() + ' 円' : '-') + '</td></tr>'
-        + '<tr><th>仕入価格</th><td>' + (product.costPrice ? product.costPrice.toLocaleString() + ' 円' : '-') + '</td></tr>'
+        + '<tr><th>販売価格</th><td>' + yen(product.defaultPrice) + '</td></tr>'
+        + '<tr><th>仕入価格</th><td>' + yen(product.costPrice) + '</td></tr>'
         + '<tr><th>期限管理</th><td>' + (product.trackExpiry ? 'あり' : 'なし') + '</td></tr>'
-        + (product.trackExpiry ? '<tr><th>期限アラート日数</th><td>' + (product.expiryAlertDays || 30) + ' 日</td></tr>' : '')
+        + (product.trackExpiry ? '<tr><th>期限アラート日数</th><td>' + TanaCalc.resolveExpiryAlertDays(product, defaultExpiryAlertDays) + ' 日</td></tr>' : '')
         + '<tr><th>備考</th><td>' + esc(product.notes || '') + '</td></tr>'
         + '</table>'
         + '</div>';
 
     content.innerHTML = html;
+    fillPhotos(content, new Map([['detail', product.photo]]));
 
-    // Update the static stock display
     const stockEl = document.getElementById('product-detail-stock');
     if (stockEl) {
-        stockEl.textContent = stock + ' ' + (product.unit || '個');
+        stockEl.textContent = stock + ' ' + (typeof product.unit === 'string' && product.unit ? product.unit : '個');
         stockEl.className = 'detail-stock-value ' + stockClass;
     }
 
-    // Wire up static edit/delete buttons with current product ID
-    const editBtn = document.getElementById('product-detail-edit-btn');
-    if (editBtn) {
-        editBtn.onclick = () => { openProductForm(product.id); closeProductDetail(); };
-    }
-    const deleteBtn = document.getElementById('product-detail-delete-btn');
-    if (deleteBtn) {
-        deleteBtn.onclick = () => deleteProduct(product.id);
-    }
-
+    // 編集・削除のボタンは静的な要素。いま開いている商品の id を持たせる（クリックは initEventListeners で拾う）
+    detailProductId = product.id;
     overlay.hidden = false;
 }
 
 function closeProductDetail() {
     const overlay = document.getElementById('product-detail-overlay');
     if (overlay) overlay.hidden = true;
+    detailProductId = null;
 }
 
 async function deleteProduct(productId) {
     const confirmed = await showConfirm('この商品を削除しますか？（在庫データは保持されます）');
     if (!confirmed) return;
 
-    const product = await dbGet('products', productId);
-    if (product) {
-        product.isActive = false;
-        product.updatedAt = new Date().toISOString();
-        await dbUpdate('products', product);
+    try {
+        await runWriteTx('products', (tx, ctx) => {
+            const store = tx.objectStore('products');
+            const req = store.get(productId);
+            req.onsuccess = ctx.guard(() => {
+                if (!req.result) throw new Error('商品が見つかりません');
+                store.put({ ...req.result, isActive: false, updatedAt: new Date().toISOString() });
+            });
+        });
         showToast('商品を削除しました', 'success');
         closeProductDetail();
         await loadProducts();
+    } catch (err) {
+        console.error('Failed to delete product:', err);
+        showToast(err && err.message === '商品が見つかりません' ? err.message : '削除に失敗しました', 'error');
     }
 }
 
 // Photo handling
+// Photo handling
+/** フォームで選んだ写真（data URL）。img の src から読み戻さない */
+let currentPhotoData = '';
+/** 商品フォームを開いたときの期限アラート日数（自前の値を持たない商品は、触れなければ書き込まない） */
+let formExpiryDays = { shown: '', own: false };
+
+function setPhotoPreview(photo) {
+    const preview = document.getElementById('photo-preview');
+    currentPhotoData = setImagePhoto(preview, photo) ? photo : '';
+    const clearBtn = document.getElementById('clear-photo-btn');
+    if (clearBtn) clearBtn.hidden = !currentPhotoData;
+}
+
 function handlePhotoInput(event) {
     const file = event.target.files[0];
     if (!file) return;
+    if (!/^image\//.test(file.type)) {
+        showToast('画像ファイルを選んでください', 'error');
+        return;
+    }
 
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -708,30 +924,16 @@ function handlePhotoInput(event) {
             const ctx = canvas.getContext('2d');
             ctx.drawImage(img, 0, 0, width, height);
 
-            const compressed = canvas.toDataURL('image/jpeg', 0.6);
-
-            // Display preview
-            const preview = document.getElementById('photo-preview');
-            if (preview) {
-                preview.src = compressed;
-                preview.hidden = false;
-            }
-            const clearBtn = document.getElementById('clear-photo-btn');
-            if (clearBtn) clearBtn.hidden = false;
+            setPhotoPreview(canvas.toDataURL('image/jpeg', 0.6));
         };
+        img.onerror = () => showToast('画像を読み込めませんでした', 'error');
         img.src = e.target.result;
     };
     reader.readAsDataURL(file);
 }
 
 function clearPhoto() {
-    const preview = document.getElementById('photo-preview');
-    if (preview) {
-        preview.src = '';
-        preview.hidden = true;
-    }
-    const clearBtn = document.getElementById('clear-photo-btn');
-    if (clearBtn) clearBtn.hidden = true;
+    setPhotoPreview('');
     const fileInput = document.getElementById('photo-input');
     if (fileInput) fileInput.value = '';
 }
@@ -747,11 +949,39 @@ function filterProducts() {
 let html5QrcodeScanner = null;
 let lastScanCode = '';
 let lastScanTime = 0;
+/** スキャナーの世代。閉じる・開き直すたびに進める（起動の途中で閉じたら、起動後に止める） */
+let scannerGeneration = 0;
+
+function scannerConfig(withConstraints) {
+    const config = {
+        fps: 15,
+        qrbox: (viewfinderWidth, viewfinderHeight) => ({
+            width: Math.min(400, Math.floor(viewfinderWidth * 0.85)),
+            height: Math.min(150, Math.floor(viewfinderHeight * 0.3))
+        }),
+        disableFlip: true,
+    };
+    if (withConstraints) {
+        config.videoConstraints = {
+            facingMode: { exact: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+            advanced: [{ focusMode: 'continuous' }]
+        };
+    }
+    return config;
+}
+
+/** カメラの許可が拒否された（やり直しても同じなので、やり直さない） */
+function isCameraDenied(err) {
+    return /NotAllowedError|Permission/i.test(String(err && (err.name || err.message) || err));
+}
 
 async function openScanner(callback) {
     const overlay = document.getElementById('scan-overlay');
     if (!overlay) return;
 
+    const gen = ++scannerGeneration;
     scanCallback = callback;
     overlay.hidden = false;
 
@@ -771,60 +1001,41 @@ async function openScanner(callback) {
             ]
         });
     }
+    const scanner = html5QrcodeScanner;
 
     // 前回のスキャンが残っている場合は停止してから開始
     try {
-        await html5QrcodeScanner.stop();
+        await scanner.stop();
     } catch (e) {
         // 未起動の場合のエラーは無視
     }
+    if (gen !== scannerGeneration) return;
 
-    html5QrcodeScanner.start(
-        { facingMode: 'environment' },
-        {
-            fps: 15,
-            qrbox: (viewfinderWidth, viewfinderHeight) => ({
-                width: Math.min(400, Math.floor(viewfinderWidth * 0.85)),
-                height: Math.min(150, Math.floor(viewfinderHeight * 0.3))
-            }),
-            disableFlip: true,
-            videoConstraints: {
-                facingMode: { exact: 'environment' },
-                width: { ideal: 1920 },
-                height: { ideal: 1080 },
-                advanced: [{ focusMode: 'continuous' }]
-            }
-        },
-        onScanSuccess,
-        (errorMessage) => {
-            // Scan error - ignore, keep scanning
+    const start = (withConstraints) => scanner.start(
+        { facingMode: 'environment' }, scannerConfig(withConstraints), onScanSuccess, () => {}
+    );
+    try {
+        try {
+            await start(true);
+        } catch (err) {
+            if (isCameraDenied(err) || gen !== scannerGeneration) throw err;
+            // videoConstraints 失敗時はフォールバック（focusMode非対応端末）
+            console.warn('Scanner start with videoConstraints failed, retrying:', err);
+            await start(false);
         }
-    ).then(() => {
-        reinforceAutofocus();
-        setupTapToFocus();
-    }).catch(err => {
-        // videoConstraints 失敗時はフォールバック（focusMode非対応端末）
-        console.warn('Scanner start with videoConstraints failed, retrying:', err);
-        html5QrcodeScanner.start(
-            { facingMode: 'environment' },
-            {
-                fps: 15,
-                qrbox: (viewfinderWidth, viewfinderHeight) => ({
-                    width: Math.min(400, Math.floor(viewfinderWidth * 0.85)),
-                    height: Math.min(150, Math.floor(viewfinderHeight * 0.3))
-                }),
-                disableFlip: true,
-            },
-            onScanSuccess,
-            (errorMessage) => {}
-        ).then(() => {
-            reinforceAutofocus();
-            setupTapToFocus();
-        }).catch(err2 => {
-            console.error('Scanner start failed:', err2);
-            showToast('カメラの起動に失敗しました', 'error');
-        });
-    });
+    } catch (err) {
+        if (gen !== scannerGeneration) return;
+        console.error('Scanner start failed:', err);
+        showToast(isCameraDenied(err) ? 'カメラの使用が許可されていません' : 'カメラの起動に失敗しました', 'error');
+        return;
+    }
+    // 起動を待つ間に閉じられていたら、ここで止める（カメラを点けっぱなしにしない）
+    if (gen !== scannerGeneration) {
+        scanner.stop().catch(() => {});
+        return;
+    }
+    reinforceAutofocus();
+    setupTapToFocus();
 }
 
 function getScannerVideoTrack() {
@@ -894,6 +1105,7 @@ function setupTapToFocus() {
 }
 
 function closeScanner() {
+    scannerGeneration++;
     const overlay = document.getElementById('scan-overlay');
     if (overlay) overlay.hidden = true;
 
@@ -918,26 +1130,18 @@ function onScanSuccess(decodedText) {
     lastScanCode = decodedText;
     lastScanTime = now;
 
-    const TanaCalc = window.TanaCalc;
-
-    // Validate JAN code
-    if (TanaCalc && TanaCalc.validateJanCode) {
-        const result = TanaCalc.validateJanCode(decodedText);
-        if (result && !result.valid) {
-            showToast('無効なバーコードです: ' + decodedText, 'error');
-            return;
-        }
+    const result = window.TanaCalc.validateJanCode(decodedText);
+    if (!result.valid) {
+        showToast('無効なバーコードです: ' + decodedText, 'error');
+        return;
     }
 
-    // Play scan sound if enabled
     playScanSound();
 
-    // Call callback
-    if (scanCallback) {
-        scanCallback(decodedText);
-    }
-
+    // 閉じる前に受け取っておく（closeScanner が scanCallback を消す）
+    const callback = scanCallback;
     closeScanner();
+    if (callback) callback(decodedText);
 }
 
 function playScanSound() {
@@ -985,12 +1189,7 @@ async function loadTransactionTab() {
 
     // Set default dates to today
     const today = getTodayString();
-    const dateInputs = [
-        'receive-date',
-        'use-date',
-        'sell-date',
-    ];
-    dateInputs.forEach(id => {
+    ['receive-date', 'use-date', 'sell-date'].forEach(id => {
         const el = document.getElementById(id);
         if (el && !el.value) el.value = today;
     });
@@ -999,7 +1198,8 @@ async function loadTransactionTab() {
     if (!currentSubTab['transactions']) {
         currentSubTab['transactions'] = defaultTransactionType;
     }
-    switchSubTab('transactions', currentSubTab['transactions']);
+    const shown = showSubTab('transactions', currentSubTab['transactions']);
+    if (shown === 'history') await loadTransactionHistory();
 }
 
 function getTodayString() {
@@ -1009,187 +1209,171 @@ function getTodayString() {
         + String(d.getDate()).padStart(2, '0');
 }
 
+/** 商品の選択肢を毎回作り直す（後から登録・削除した商品を、再読み込みなしで反映する） */
+function fillProductSelect(select, products, allLabel, labelOf) {
+    if (!select) return;
+    const currentValue = select.value;
+    select.innerHTML = '';
+    const head = document.createElement('option');
+    head.value = '';
+    head.textContent = allLabel;
+    select.appendChild(head);
+    products.forEach(p => {
+        const option = document.createElement('option');
+        option.value = p.id;
+        option.textContent = labelOf(p);
+        select.appendChild(option);
+    });
+    // 消えた商品が選ばれていたら先頭に戻す
+    select.value = products.some(p => p.id === currentValue) ? currentValue : '';
+}
+
+function sortedActiveProducts(products) {
+    return products
+        .filter(p => p.isActive !== false && typeof p.id === 'string')
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ja'));
+}
+
 async function populateProductDropdowns() {
-    const products = await dbGetAll('products');
-    const activeProducts = products.filter(p => p.isActive !== false);
-    activeProducts.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ja'));
-
-    const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
-    const dropdowns = [
-        'receive-product',
-        'use-product',
-        'sell-product',
-    ];
-
-    dropdowns.forEach(id => {
-        const select = document.getElementById(id);
-        if (!select) return;
-
-        const currentValue = select.value;
-        select.innerHTML = '<option value="">商品を選択</option>';
-
-        activeProducts.forEach(p => {
-            const option = document.createElement('option');
-            option.value = p.id;
-            option.textContent = p.name + ' (' + p.productCode + ')';
-            select.appendChild(option);
-        });
-
-        if (currentValue) select.value = currentValue;
+    const activeProducts = sortedActiveProducts(await dbGetAll('products'));
+    ['receive-product', 'use-product', 'sell-product'].forEach(id => {
+        fillProductSelect(document.getElementById(id), activeProducts, '商品を選択',
+            p => String(p.name || '') + ' (' + String(p.productCode || '') + ')');
     });
 }
 
-async function saveTransaction(type) {
+/** 入出庫フォームを読み、保存する取引を作る。不正なら {error} */
+function readTransactionForm(type) {
     const TanaCalc = window.TanaCalc;
-
-    const prefix = type;
     const getValue = (suffix) => {
-        const el = document.getElementById(prefix + '-' + suffix);
+        const el = document.getElementById(type + '-' + suffix);
         return el ? el.value.trim() : '';
     };
 
     const productId = getValue('product');
-    const dateStr = getValue('date');
-    const quantityStr = getValue('quantity');
-    const lotNumber = getValue('lot-number');
-    const expiryDate = getValue('expiry-date');
-    const unitCostStr = getValue('unit-cost');
-    const notes = getValue('notes');
+    if (!productId) return { error: '商品を選択してください' };
 
-    if (!productId) {
-        showToast('商品を選択してください', 'error');
-        return;
-    }
-
-    let quantity = parseInt(quantityStr);
-    if (isNaN(quantity) || quantity <= 0) {
-        showToast('数量を正しく入力してください', 'error');
-        return;
-    }
-
-    // For use and sell, store quantity as negative
-    if (type === 'use' || type === 'sell') {
-        quantity = -Math.abs(quantity);
-    }
+    const qty = TanaCalc.parseQuantityInput(getValue('quantity'));
+    if (qty.error) return { error: qty.error };
+    const unitCost = TanaCalc.parseAmountInput(getValue('unit-cost'));
+    if (unitCost.error) return { error: unitCost.error };
 
     const transaction = {
         id: generateId(),
         productId: productId,
         transactionType: type,
-        quantity: quantity,
-        date: dateStr || getTodayString(),
-        lotNumber: lotNumber || '',
-        expiryDate: expiryDate || '',
-        unitCost: unitCostStr ? parseInt(unitCostStr) : null,
-        notes: notes || '',
+        // 使用・販売は負数で保存する（在庫は符号つきの合計）
+        quantity: TanaCalc.OUTGOING_TYPES.includes(type) ? -qty.value : qty.value,
+        date: getValue('date') || getTodayString(),
+        lotNumber: getValue('lot-number'),
+        expiryDate: getValue('expiry-date'),
+        unitCost: unitCost.value,
+        notes: getValue('notes'),
         createdAt: new Date().toISOString(),
     };
+    const result = TanaCalc.validateTransaction(transaction);
+    if (!result.valid) return { error: result.errors[0] };
+    return { transaction };
+}
 
-    // Validate
-    if (TanaCalc && TanaCalc.validateTransaction) {
-        const result = TanaCalc.validateTransaction(transaction);
-        if (result && !result.valid) {
-            showToast(result.errors[0], 'error');
+function resetTransactionForm(type) {
+    const form = document.getElementById(type + '-form');
+    if (form) form.reset();
+    const dateInput = document.getElementById(type + '-date');
+    if (dateInput) dateInput.value = getTodayString();
+    const lotGroup = document.getElementById(type + '-lot-number-group');
+    if (lotGroup) lotGroup.hidden = true;
+    const expiryGroup = document.getElementById(type + '-expiry-date-group');
+    if (expiryGroup) expiryGroup.hidden = true;
+}
+
+/**
+ * 取引を書く。商品がまだ有効かを、書き込みと同じトランザクションの中で確かめる
+ * （確認ダイアログの間に別のタブで削除された商品へ書かない）
+ */
+function addTransactionChecked(transaction) {
+    return runWriteTx(['products', 'stock_transactions'], (tx, ctx) => {
+        const req = tx.objectStore('products').get(transaction.productId);
+        req.onsuccess = ctx.guard(() => {
+            const product = req.result;
+            if (!product || product.isActive === false) {
+                throw new Error('商品が見つかりません（削除された可能性があります）');
+            }
+            ctx.result = product;
+            tx.objectStore('stock_transactions').add(transaction);
+        });
+    });
+}
+
+async function saveTransaction(type) {
+    if (!window.TanaCalc.FORM_TRANSACTION_TYPES.includes(type)) return;
+    const btn = document.getElementById('save-' + type + '-btn');
+    await runExclusive('save-tx-' + type, async () => {
+        const form = readTransactionForm(type);
+        if (form.error) {
+            showToast(form.error, 'error');
             return;
         }
-    }
+        const transaction = form.transaction;
 
-    // Check if use/sell would result in negative stock
-    if (type === 'use' || type === 'sell') {
-        const existingTx = await dbGetByIndex('stock_transactions', 'productId', productId);
-        const currentStock = existingTx.reduce((sum, tx) => sum + tx.quantity, 0);
-        if (currentStock + quantity < 0) {
-            const confirmed = await showConfirm(
-                '在庫がマイナスになります（現在: ' + currentStock + '）。続行しますか？'
-            );
-            if (!confirmed) return;
+        try {
+            // Check if use/sell would result in negative stock
+            if (transaction.quantity < 0) {
+                const existingTx = await dbGetByIndex('stock_transactions', 'productId', transaction.productId);
+                const currentStock = window.TanaCalc.calculateCurrentStock(existingTx);
+                if (currentStock + transaction.quantity < 0) {
+                    const confirmed = await showConfirm(
+                        '在庫がマイナスになります（現在: ' + currentStock + '）。続行しますか？'
+                    );
+                    if (!confirmed) return;
+                }
+            }
+
+            const product = await addTransactionChecked(transaction);
+            const typeLabel = type === 'receive' ? '入庫' : type === 'use' ? '使用' : '販売';
+            showToast(String(product.name || '') + ' の' + typeLabel + 'を記録しました', 'success');
+            resetTransactionForm(type);
+        } catch (err) {
+            console.error('Failed to save transaction:', err);
+            showToast(err && /^商品が見つかりません/.test(err.message) ? err.message : '保存に失敗しました', 'error');
         }
-    }
-
-    try {
-        await dbAdd('stock_transactions', transaction);
-
-        const product = await dbGet('products', productId);
-        const productName = product ? product.name : '';
-        const typeLabel = type === 'receive' ? '入庫' : type === 'use' ? '使用' : '販売';
-        showToast(productName + ' の' + typeLabel + 'を記録しました', 'success');
-
-        // Clear form
-        const form = document.getElementById(prefix + '-form');
-        if (form) {
-            form.reset();
-            const dateInput = document.getElementById(prefix + '-date');
-            if (dateInput) dateInput.value = getTodayString();
-        }
-
-        // Hide lot/expiry fields
-        const lotGroup = document.getElementById(prefix + '-lot-number-group');
-        if (lotGroup) lotGroup.hidden = true;
-        const expiryGroup = document.getElementById(prefix + '-expiry-date-group');
-        if (expiryGroup) expiryGroup.hidden = true;
-
-    } catch (err) {
-        console.error('Failed to save transaction:', err);
-        showToast('保存に失敗しました', 'error');
-    }
+    }, btn);
 }
 
 async function loadTransactionHistory() {
+    const isCurrent = beginRender('history');
     const transactions = await dbGetAll('stock_transactions');
     const products = await dbGetAll('products');
+    if (!isCurrent()) return;
 
-    const productMap = {};
-    products.forEach(p => { productMap[p.id] = p; });
+    const productMap = new Map(products.map(p => [p.id, p]));
 
-    // Get filter values
     const dateFromEl = document.getElementById('history-date-from');
     const dateToEl = document.getElementById('history-date-to');
     const productFilterEl = document.getElementById('history-product-filter');
     const typeFilterEl = document.getElementById('history-type-filter');
 
+    // 商品の選択肢は毎回作り直す（後から登録した商品を出す）
+    fillProductSelect(productFilterEl, sortedActiveProducts(products), '全商品', p => String(p.name || ''));
+
     const dateFrom = dateFromEl ? dateFromEl.value : '';
     const dateTo = dateToEl ? dateToEl.value : '';
     const productFilter = productFilterEl ? productFilterEl.value : '';
     const typeFilter = typeFilterEl ? typeFilterEl.value : '';
+    const str = (v) => (typeof v === 'string' ? v : '');
 
-    // Populate product filter
-    if (productFilterEl && productFilterEl.options.length <= 1) {
-        const activeProducts = products.filter(p => p.isActive !== false);
-        activeProducts.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ja'));
-        productFilterEl.innerHTML = '<option value="">全商品</option>';
-        activeProducts.forEach(p => {
-            const option = document.createElement('option');
-            option.value = p.id;
-            option.textContent = p.name;
-            productFilterEl.appendChild(option);
-        });
-        if (productFilter) productFilterEl.value = productFilter;
-    }
-
-    // Apply filters
     let filtered = transactions;
-    if (dateFrom) {
-        filtered = filtered.filter(tx => tx.date >= dateFrom);
-    }
-    if (dateTo) {
-        filtered = filtered.filter(tx => tx.date <= dateTo);
-    }
-    if (productFilter) {
-        filtered = filtered.filter(tx => tx.productId === productFilter);
-    }
-    if (typeFilter) {
-        filtered = filtered.filter(tx => tx.transactionType === typeFilter);
-    }
+    if (dateFrom) filtered = filtered.filter(tx => str(tx.date) >= dateFrom);
+    if (dateTo) filtered = filtered.filter(tx => str(tx.date) <= dateTo);
+    if (productFilter) filtered = filtered.filter(tx => tx.productId === productFilter);
+    if (typeFilter) filtered = filtered.filter(tx => tx.transactionType === typeFilter);
 
     // Sort by date descending, then by createdAt descending
     filtered.sort((a, b) => {
-        if (a.date !== b.date) return b.date.localeCompare(a.date);
-        return (b.createdAt || '').localeCompare(a.createdAt || '');
+        if (str(a.date) !== str(b.date)) return str(b.date).localeCompare(str(a.date));
+        return str(b.createdAt).localeCompare(str(a.createdAt));
     });
 
-    // Render
     const listEl = document.getElementById('transaction-list');
     if (!listEl) return;
 
@@ -1200,54 +1384,35 @@ async function loadTransactionHistory() {
 
     let html = '';
     filtered.forEach(tx => {
-        const product = productMap[tx.productId];
+        const product = productMap.get(tx.productId);
         const productName = product ? product.name : '(削除された商品)';
         html += renderTransactionItem(tx, productName);
     });
     listEl.innerHTML = html;
 }
 
+const TX_TYPE_VIEW = {
+    receive: { label: '入庫', cls: 'tx-receive' },
+    use: { label: '使用', cls: 'tx-use' },
+    sell: { label: '販売', cls: 'tx-sell' },
+    adjust: { label: '棚卸調整', cls: 'tx-adjust' },
+    dispose: { label: '廃棄', cls: 'tx-dispose' },
+};
+
 function renderTransactionItem(transaction, productName) {
-    const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
+    const view = Object.prototype.hasOwnProperty.call(TX_TYPE_VIEW, transaction.transactionType)
+        ? TX_TYPE_VIEW[transaction.transactionType]
+        : { label: String(transaction.transactionType || ''), cls: 'tx-other' };
 
-    let typeLabel = '';
-    let borderClass = '';
-    switch (transaction.transactionType) {
-        case 'receive':
-            typeLabel = '入庫';
-            borderClass = 'tx-receive';
-            break;
-        case 'use':
-            typeLabel = '使用';
-            borderClass = 'tx-use';
-            break;
-        case 'sell':
-            typeLabel = '販売';
-            borderClass = 'tx-sell';
-            break;
-        case 'adjust':
-            typeLabel = '棚卸調整';
-            borderClass = 'tx-adjust';
-            break;
-        case 'dispose':
-            typeLabel = '廃棄';
-            borderClass = 'tx-dispose';
-            break;
-        default:
-            typeLabel = transaction.transactionType || '';
-            borderClass = 'tx-other';
-    }
+    const qty = window.TanaCalc.quantityOf(transaction);
+    const sign = qty >= 0 ? '+' : '-';
+    const qtyClass = qty >= 0 ? 'qty-plus' : 'qty-minus';
 
-    const displayQty = Math.abs(transaction.quantity);
-    const sign = transaction.quantity >= 0 ? '+' : '-';
-    const qtyClass = transaction.quantity >= 0 ? 'qty-plus' : 'qty-minus';
-
-    let html = '<div class="transaction-item ' + borderClass + ' clickable-item" data-product-id="' + (transaction.productId || '') + '">'
+    let html = '<div class="transaction-item ' + view.cls + ' clickable-item" data-product-id="' + esc(transaction.productId || '') + '">'
         + '<div class="tx-info">'
         + '<div class="tx-product-name">' + esc(productName) + '</div>'
         + '<div class="tx-meta">'
-        + '<span class="tx-type-badge">' + typeLabel + '</span>'
+        + '<span class="tx-type-badge">' + esc(view.label) + '</span>'
         + '<span class="tx-date">' + esc(transaction.date) + '</span>'
         + '</div>';
 
@@ -1262,7 +1427,7 @@ function renderTransactionItem(transaction, productName) {
     }
 
     html += '</div>'
-        + '<div class="tx-quantity ' + qtyClass + '">' + sign + displayQty + '</div>'
+        + '<div class="tx-quantity ' + qtyClass + '">' + sign + Math.abs(qty) + '</div>'
         + '</div>';
 
     return html;
@@ -1281,10 +1446,12 @@ function onTransactionProductChange(selectElement, type) {
     }
 
     dbGet('products', productId).then(product => {
+        // 読み込みの間に選び直されていたら、古い結果で表示を変えない
+        if (selectElement.value !== productId) return;
         const show = !!(product && product.trackExpiry);
         if (lotNumberGroup) lotNumberGroup.hidden = !show;
         if (expiryDateGroup) expiryDateGroup.hidden = !show;
-    });
+    }).catch(err => console.error('Failed to load product:', err));
 }
 
 // =============================================================================
@@ -1292,8 +1459,9 @@ function onTransactionProductChange(selectElement, type) {
 // =============================================================================
 
 async function loadInventoryTab() {
-    // Check for active count
+    const isCurrent = beginRender('inventory');
     const counts = await dbGetAll('inventory_counts');
+    if (!isCurrent()) return;
     const activeCounts = counts.filter(c => c.status === 'in_progress');
 
     const activeSection = document.getElementById('active-count-section');
@@ -1301,14 +1469,11 @@ async function loadInventoryTab() {
     const historySection = document.getElementById('count-history-list');
 
     if (activeCounts.length > 0) {
-        // Resume active count
         activeCountId = activeCounts[0].id;
-        const activeCount = activeCounts[0];
-
         if (startSection) startSection.hidden = true;
         if (activeSection) {
             activeSection.hidden = false;
-            renderActiveCount(activeCount);
+            renderActiveCount(activeCounts[0]);
         }
     } else {
         activeCountId = null;
@@ -1316,25 +1481,23 @@ async function loadInventoryTab() {
         if (startSection) startSection.hidden = false;
     }
 
-    // Show history
     if (historySection) {
+        const str = (v) => (typeof v === 'string' ? v : '');
         const completedCounts = counts
             .filter(c => c.status === 'completed')
-            .sort((a, b) => (b.countDate || '').localeCompare(a.countDate || ''));
+            .sort((a, b) => str(b.countDate).localeCompare(str(a.countDate)));
 
         if (completedCounts.length === 0) {
             historySection.innerHTML = '<p class="empty-state">履歴がありません</p>';
         } else {
             let html = '';
             completedCounts.forEach(count => {
-                const itemCount = count.items ? count.items.length : 0;
-                const varianceCount = count.items
-                    ? count.items.filter(i => i.actualQuantity !== i.systemQuantity).length
-                    : 0;
-                html += '<div class="count-history-item" data-count-id="' + count.id + '" onclick="showCountHistoryDetail(\'' + count.id + '\')">'
-                    + '<div class="count-history-date">' + (count.countDate || '') + '</div>'
+                const items = Array.isArray(count.items) ? count.items : [];
+                const varianceCount = items.filter(i => i.actualQuantity !== i.systemQuantity).length;
+                html += '<div class="count-history-item" data-action="show-count-history" data-count-id="' + esc(count.id) + '">'
+                    + '<div class="count-history-date">' + esc(count.countDate || '') + '</div>'
                     + '<div class="count-history-meta">'
-                    + '<span>' + itemCount + ' 品目</span>'
+                    + '<span>' + items.length + ' 品目</span>'
                     + '<span>差異: ' + varianceCount + ' 件</span>'
                     + '</div>'
                     + '</div>';
@@ -1348,20 +1511,18 @@ async function showCountHistoryDetail(countId) {
     const count = await dbGet('inventory_counts', countId);
     if (!count) return;
 
-    const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
     const overlay = document.getElementById('count-history-detail-overlay');
     const summaryEl = document.getElementById('count-history-detail-summary');
     const itemsEl = document.getElementById('count-history-detail-items');
     if (!overlay || !summaryEl || !itemsEl) return;
 
-    const items = count.items || [];
+    const items = Array.isArray(count.items) ? count.items : [];
     const varianceCount = items.filter(i => i.actualQuantity !== i.systemQuantity).length;
+    const completedAt = count.completedAt ? new Date(count.completedAt) : null;
 
     summaryEl.innerHTML = '<table class="detail-table">'
         + '<tr><th>棚卸日</th><td>' + esc(count.countDate || '') + '</td></tr>'
-        + '<tr><th>完了日時</th><td>' + esc(count.completedAt ? new Date(count.completedAt).toLocaleString('ja-JP') : '') + '</td></tr>'
+        + '<tr><th>完了日時</th><td>' + esc(completedAt && !isNaN(completedAt) ? completedAt.toLocaleString('ja-JP') : '') + '</td></tr>'
         + '<tr><th>品目数</th><td>' + items.length + '</td></tr>'
         + '<tr><th>差異あり</th><td>' + varianceCount + ' 件</td></tr>'
         + '</table>';
@@ -1372,13 +1533,14 @@ async function showCountHistoryDetail(countId) {
         + '</tr></thead><tbody>';
 
     items.forEach(item => {
-        const diff = (item.actualQuantity || 0) - (item.systemQuantity || 0);
+        const system = num(item.systemQuantity);
+        const actual = num(item.actualQuantity);
+        const diff = actual - system;
         const diffSign = diff > 0 ? '+' : '';
-        const diffClass = diff !== 0 ? 'variance-diff' : '';
-        html += '<tr class="' + diffClass + '">'
+        html += '<tr class="' + (diff !== 0 ? 'variance-diff' : '') + '">'
             + '<td>' + esc(item.productName || '') + '</td>'
-            + '<td>' + (item.systemQuantity || 0) + '</td>'
-            + '<td>' + (item.actualQuantity || 0) + '</td>'
+            + '<td>' + system + '</td>'
+            + '<td>' + actual + '</td>'
             + '<td>' + diffSign + diff + '</td>'
             + '</tr>';
     });
@@ -1389,58 +1551,57 @@ async function showCountHistoryDetail(countId) {
 }
 
 async function startNewCount() {
-    const products = await dbGetAll('products');
-    const activeProducts = products.filter(p => p.isActive !== false);
+    await runExclusive('start-count', async () => {
+        try {
+            const products = await dbGetAll('products');
+            const activeProducts = products.filter(p => p.isActive !== false);
+            if (activeProducts.length === 0) {
+                showToast('商品が登録されていません', 'error');
+                return;
+            }
+            const stockMap = window.TanaCalc.buildStockMap(await dbGetAll('stock_transactions'));
+            const items = activeProducts.map(p => ({
+                productId: p.id,
+                productName: p.name,
+                productCode: p.productCode,
+                photo: window.TanaCalc.isSafePhotoDataUrl(p.photo) ? p.photo : '',
+                unit: p.unit || '個',
+                systemQuantity: stockMap[p.id] || 0,
+                actualQuantity: null,
+                status: 'uncounted',
+            })).sort((a, b) => String(a.productName || '').localeCompare(String(b.productName || ''), 'ja'));
 
-    if (activeProducts.length === 0) {
-        showToast('商品が登録されていません', 'error');
-        return;
-    }
-
-    const transactions = await dbGetAll('stock_transactions');
-    const stockMap = {};
-    transactions.forEach(tx => {
-        if (!stockMap[tx.productId]) stockMap[tx.productId] = 0;
-        stockMap[tx.productId] += tx.quantity;
-    });
-
-    const items = activeProducts.map(p => ({
-        productId: p.id,
-        productName: p.name,
-        productCode: p.productCode,
-        photo: p.photo || '',
-        unit: p.unit || '個',
-        systemQuantity: stockMap[p.id] || 0,
-        actualQuantity: null,
-        status: 'uncounted',
-    }));
-
-    // Sort by name
-    items.sort((a, b) => (a.productName || '').localeCompare(b.productName || '', 'ja'));
-
-    const count = {
-        id: generateId(),
-        countDate: getTodayString(),
-        status: 'in_progress',
-        items: items,
-        createdAt: new Date().toISOString(),
-    };
-
-    await dbAdd('inventory_counts', count);
-    activeCountId = count.id;
-
-    showToast('棚卸を開始しました（' + items.length + ' 品目）', 'info');
-    await loadInventoryTab();
+            const count = {
+                id: generateId(),
+                countDate: getTodayString(),
+                status: 'in_progress',
+                items: items,
+                createdAt: new Date().toISOString(),
+            };
+            // 進行中の棚卸は1つだけ（別のタブで始めた棚卸と重ねない）
+            await runWriteTx('inventory_counts', (tx, ctx) => {
+                const store = tx.objectStore('inventory_counts');
+                const req = store.index('status').count('in_progress');
+                req.onsuccess = ctx.guard(() => {
+                    if (req.result > 0) throw new Error('進行中の棚卸があります');
+                    store.add(count);
+                });
+            });
+            activeCountId = count.id;
+            showToast('棚卸を開始しました（' + items.length + ' 品目）', 'info');
+        } catch (err) {
+            console.error('Failed to start count:', err);
+            showToast(err && err.message === '進行中の棚卸があります' ? err.message : '棚卸を開始できませんでした', 'error');
+        }
+        await loadInventoryTab();
+    }, document.getElementById('start-count-btn'));
 }
 
 function renderActiveCount(count) {
     const container = document.getElementById('active-count-section');
     if (!container) return;
 
-    const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
-    const items = count.items || [];
+    const items = Array.isArray(count.items) ? count.items : [];
     const countedCount = items.filter(i => i.status === 'counted').length;
     const totalCount = items.length;
     const progress = totalCount > 0 ? Math.round((countedCount / totalCount) * 100) : 0;
@@ -1454,38 +1615,40 @@ function renderActiveCount(count) {
         + '</div>'
         + '<div class="count-items">';
 
+    const photoById = new Map();
     items.forEach((item, index) => {
+        photoById.set(String(index), item.photo);
         html += renderCountItem(item, index);
     });
 
     html += '</div>'
         + '<div class="count-actions">'
-        + '<button class="btn btn-primary" onclick="completeCount()">棚卸完了</button>'
-        + '<button class="btn btn-danger" onclick="cancelCount()">中止</button>'
+        + '<button type="button" class="btn btn-primary" data-action="complete-count">棚卸完了</button>'
+        + '<button type="button" class="btn btn-danger" data-action="cancel-count">中止</button>'
         + '</div>';
 
     container.innerHTML = html;
+    fillPhotos(container, photoById);
 }
 
 function renderCountItem(item, index) {
-    const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
     const statusClass = item.status === 'counted' ? 'count-item-done' : 'count-item-pending';
-    const actualDisplay = item.actualQuantity !== null ? item.actualQuantity : '-';
+    const counted = item.status === 'counted' && typeof item.actualQuantity === 'number';
+    const actualDisplay = counted ? num(item.actualQuantity) : '-';
+    const system = num(item.systemQuantity);
 
     let varianceHtml = '';
-    if (item.status === 'counted' && item.actualQuantity !== item.systemQuantity) {
-        const diff = item.actualQuantity - item.systemQuantity;
+    if (counted && item.actualQuantity !== system) {
+        const diff = num(item.actualQuantity) - system;
         const diffSign = diff > 0 ? '+' : '';
         varianceHtml = '<span class="count-variance">(差異: ' + diffSign + diff + ')</span>';
     }
 
-    const photoHtml = item.photo
-        ? '<img src="' + item.photo + '" alt="" class="count-item-photo" />'
+    const photoHtml = window.TanaCalc.isSafePhotoDataUrl(item.photo)
+        ? '<img alt="" class="count-item-photo" data-photo-key="' + index + '" />'
         : '<div class="count-item-photo product-thumb-placeholder"></div>';
 
-    return '<div class="count-item ' + statusClass + '" onclick="openNumpad(' + index + ')">'
+    return '<div class="count-item ' + statusClass + '" data-action="open-numpad" data-index="' + index + '">'
         + '<div class="count-item-left">'
         + photoHtml
         + '<div class="count-item-info">'
@@ -1494,7 +1657,7 @@ function renderCountItem(item, index) {
         + '</div>'
         + '</div>'
         + '<div class="count-item-right">'
-        + '<div class="count-item-system">理論: ' + item.systemQuantity + ' ' + esc(item.unit) + '</div>'
+        + '<div class="count-item-system">理論: ' + system + ' ' + esc(item.unit) + '</div>'
         + '<div class="count-item-actual">実数: ' + actualDisplay + ' ' + esc(item.unit) + '</div>'
         + varianceHtml
         + '</div>'
@@ -1503,38 +1666,45 @@ function renderCountItem(item, index) {
 
 let numpadValue = '';
 let numpadIndex = -1;
+/** テンキーで開いている品目の商品 id（開いた後に品目が入れ替わっていないかを確かめる） */
+let numpadProductId = null;
+/** テンキーで打てる桁数（数量の上限 999999 に合わせる） */
+const NUMPAD_MAX_DIGITS = 6;
 
 function openNumpad(index) {
-    const count = null; // Will fetch from DB
-    dbGet('inventory_counts', activeCountId).then(activeCount => {
-        if (!activeCount || !activeCount.items[index]) return;
+    const countId = activeCountId;
+    if (!countId) return;
+    dbGet('inventory_counts', countId).then(activeCount => {
+        const items = activeCount && Array.isArray(activeCount.items) ? activeCount.items : [];
+        const item = items[index];
+        if (!item || activeCount.status !== 'in_progress') return;
 
-        const item = activeCount.items[index];
         numpadIndex = index;
-        numpadValue = item.actualQuantity !== null ? String(item.actualQuantity) : '';
+        numpadProductId = item.productId;
+        numpadValue = (item.status === 'counted' && typeof item.actualQuantity === 'number') ? String(item.actualQuantity) : '';
 
         const overlay = document.getElementById('numpad-overlay');
         const productNameEl = document.getElementById('numpad-product-name');
         const systemQtyEl = document.getElementById('numpad-system-stock');
         const displayEl = document.getElementById('numpad-display');
 
-        const TanaCalc = window.TanaCalc;
-        const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
-        if (productNameEl) productNameEl.textContent = item.productName;
-        if (systemQtyEl) systemQtyEl.textContent = '理論在庫: ' + item.systemQuantity + ' ' + item.unit;
+        if (productNameEl) productNameEl.textContent = String(item.productName || '');
+        if (systemQtyEl) systemQtyEl.textContent = '理論在庫: ' + num(item.systemQuantity) + ' ' + String(item.unit || '');
         if (displayEl) displayEl.textContent = numpadValue || '0';
+        setImagePhoto(document.getElementById('numpad-product-photo'), item.photo);
         if (overlay) overlay.hidden = false;
-    });
+    }).catch(err => console.error('Failed to open numpad:', err));
 }
 
 function closeNumpad() {
     const overlay = document.getElementById('numpad-overlay');
     if (overlay) overlay.hidden = true;
     numpadIndex = -1;
+    numpadProductId = null;
     numpadValue = '';
 }
 
+/** テンキーの入力。受け付けるのは数字・C・backspace だけ（確定ボタンの値を数字に混ぜない） */
 function numpadInput(value) {
     const displayEl = document.getElementById('numpad-display');
 
@@ -1542,13 +1712,14 @@ function numpadInput(value) {
         numpadValue = '';
     } else if (value === 'backspace') {
         numpadValue = numpadValue.slice(0, -1);
-    } else {
-        // Prevent leading zeros (except for "0" itself)
-        if (numpadValue === '0' && value !== '.') {
+    } else if (/^[0-9]$/.test(value)) {
+        if (numpadValue === '0') {
             numpadValue = value;
-        } else {
+        } else if (numpadValue.length < NUMPAD_MAX_DIGITS) {
             numpadValue += value;
         }
+    } else {
+        return;
     }
 
     if (displayEl) {
@@ -1559,103 +1730,162 @@ function numpadInput(value) {
 async function confirmNumpad() {
     if (numpadIndex < 0 || !activeCountId) return;
 
-    const qty = numpadValue === '' ? 0 : parseInt(numpadValue);
-    if (isNaN(qty) || qty < 0) {
-        showToast('正しい数量を入力してください', 'error');
+    // 空は 0（「C」で消して確定 = 在庫なし）
+    const parsed = window.TanaCalc.parseQuantityInput(numpadValue === '' ? '0' : numpadValue, { allowZero: true });
+    if (parsed.error) {
+        showToast(parsed.error, 'error');
         return;
     }
+    const index = numpadIndex;
+    const productId = numpadProductId;
+    const countId = activeCountId;
 
-    const activeCount = await dbGet('inventory_counts', activeCountId);
-    if (!activeCount || !activeCount.items[numpadIndex]) return;
-
-    activeCount.items[numpadIndex].actualQuantity = qty;
-    activeCount.items[numpadIndex].status = 'counted';
-
-    await dbUpdate('inventory_counts', activeCount);
-
-    closeNumpad();
-    renderActiveCount(activeCount);
+    await runExclusive('confirm-numpad', async () => {
+        try {
+            const updated = await runWriteTx('inventory_counts', (tx, ctx) => {
+                const store = tx.objectStore('inventory_counts');
+                const req = store.get(countId);
+                req.onsuccess = ctx.guard(() => {
+                    const count = req.result;
+                    if (!count || count.status !== 'in_progress') throw new Error('この棚卸は完了または中止されています');
+                    const items = Array.isArray(count.items) ? count.items : [];
+                    if (!items[index] || items[index].productId !== productId) throw new Error('棚卸の品目が変わっています。開き直してください');
+                    const next = {
+                        ...count,
+                        items: items.map((it, i) => (i === index ? { ...it, actualQuantity: parsed.value, status: 'counted' } : it)),
+                    };
+                    store.put(next);
+                    ctx.result = next;
+                });
+            });
+            closeNumpad();
+            renderActiveCount(updated);
+        } catch (err) {
+            console.error('Failed to save count:', err);
+            closeNumpad();
+            showToast(err && err.message ? err.message : '保存に失敗しました', 'error');
+            await loadInventoryTab();
+        }
+    });
 }
 
+/**
+ * 棚卸を完了する。読み直し・在庫の計算・調整の取引・完了の記録を1つのトランザクションで行う。
+ * 調整は「完了した時点の在庫」との差で作る（棚卸の最中に入出庫があっても二重に数えない）。
+ */
 async function completeCount() {
     if (!activeCountId) return;
+    const countId = activeCountId;
+    await runExclusive('complete-count', async () => {
+        const confirmed = await showConfirm('棚卸を完了しますか？差異がある商品は自動調整されます。');
+        if (!confirmed) return;
 
-    const confirmed = await showConfirm('棚卸を完了しますか？差異がある商品は自動調整されます。');
-    if (!confirmed) return;
-
-    const activeCount = await dbGet('inventory_counts', activeCountId);
-    if (!activeCount) return;
-
-    const TanaCalc = window.TanaCalc;
-    const items = activeCount.items || [];
-
-    // Check for uncounted items — offer auto-fill with system quantities
-    const uncounted = items.filter(i => i.status !== 'counted');
-    if (uncounted.length > 0) {
-        const autoFill = await showConfirm(
-            '未カウントの商品が ' + uncounted.length + ' 件あります。\n理論在庫数で棚卸しますか？'
-        );
-        if (!autoFill) return;
-        for (const item of uncounted) {
-            item.actualQuantity = item.systemQuantity;
-            item.status = 'counted';
+        const current = await dbGet('inventory_counts', countId);
+        if (!current || current.status !== 'in_progress') {
+            showToast('この棚卸は既に完了または中止されています', 'error');
+            await loadInventoryTab();
+            return;
         }
-    }
+        const uncounted = (current.items || []).filter(i => i.status !== 'counted');
+        let autoFill = false;
+        if (uncounted.length > 0) {
+            autoFill = await showConfirm(
+                '未カウントの商品が ' + uncounted.length + ' 件あります。\n現在の在庫数で棚卸しますか？'
+            );
+            if (!autoFill) return;
+        }
 
-    // Generate variance report
-    let varianceReport = null;
-    if (TanaCalc && TanaCalc.buildVarianceReport) {
-        varianceReport = TanaCalc.buildVarianceReport(activeCount);
-    }
+        try {
+            const summary = await runWriteTx(['inventory_counts', 'stock_transactions'], (tx, ctx) => {
+                const countStore = tx.objectStore('inventory_counts');
+                const txStore = tx.objectStore('stock_transactions');
+                const countReq = countStore.get(countId);
+                countReq.onsuccess = ctx.guard(() => {
+                    const count = countReq.result;
+                    if (!count || count.status !== 'in_progress') throw new Error('この棚卸は既に完了または中止されています');
+                    const allReq = txStore.getAll();
+                    allReq.onsuccess = ctx.guard(() => {
+                        ctx.result = applyCountCompletion(count, allReq.result, autoFill, countStore, txStore);
+                    });
+                });
+            });
+            activeCountId = null;
+            showToast('棚卸完了: ' + summary.total + ' 品目中 ' + summary.match + ' 品目一致、'
+                + summary.adjusted + ' 件調整', 'success');
+        } catch (err) {
+            console.error('Failed to complete count:', err);
+            showToast(err && /棚卸/.test(err.message) ? err.message : '棚卸の完了に失敗しました', 'error');
+        }
+        await loadInventoryTab();
+    });
+}
 
-    // Create adjustment transactions for discrepancies
-    let adjustmentCount = 0;
-    for (const item of items) {
+/** completeCount のトランザクションの中身。完了した棚卸と調整の取引を書き、件数を返す */
+function applyCountCompletion(count, transactions, autoFill, countStore, txStore) {
+    const stockMap = window.TanaCalc.buildStockMap(transactions);
+    const now = new Date().toISOString();
+    const items = (count.items || []).map(item => {
+        const stockNow = stockMap[item.productId] || 0;
+        const counted = item.status === 'counted' && typeof item.actualQuantity === 'number';
+        if (!counted && !autoFill) throw new Error('未カウントの棚卸の品目があります');
+        return {
+            ...item,
+            systemQuantity: stockNow,
+            actualQuantity: counted ? item.actualQuantity : stockNow,
+            status: 'counted',
+        };
+    });
+    let adjusted = 0;
+    items.forEach(item => {
         const diff = item.actualQuantity - item.systemQuantity;
-        if (diff !== 0) {
-            const adjustmentTx = {
-                id: generateId(),
-                productId: item.productId,
-                transactionType: 'adjust',
-                quantity: diff,
-                date: activeCount.countDate,
-                lotNumber: '',
-                expiryDate: '',
-                notes: '棚卸調整 (ID: ' + activeCount.id + ')',
-                createdAt: new Date().toISOString(),
-            };
-            await dbAdd('stock_transactions', adjustmentTx);
-            adjustmentCount++;
-        }
-    }
-
-    // Update count status
-    activeCount.status = 'completed';
-    activeCount.completedAt = new Date().toISOString();
-    activeCount.varianceReport = varianceReport;
-    await dbUpdate('inventory_counts', activeCount);
-
-    activeCountId = null;
-
-    // Show summary
-    const totalItems = items.length;
-    const matchItems = items.filter(i => i.actualQuantity === i.systemQuantity).length;
-    showToast('棚卸完了: ' + totalItems + ' 品目中 ' + matchItems + ' 品目一致、'
-        + adjustmentCount + ' 件調整', 'success');
-
-    await loadInventoryTab();
+        if (diff === 0) return;
+        txStore.add({
+            id: generateId(),
+            productId: item.productId,
+            transactionType: 'adjust',
+            quantity: diff,
+            // 数量は完了時点の在庫との差なので、日付も完了した日にする（棚卸の日は notes と countId に残る）
+            date: getTodayString(),
+            lotNumber: '',
+            expiryDate: '',
+            notes: '棚卸調整 (ID: ' + count.id + ')',
+            countId: count.id,
+            createdAt: now,
+        });
+        adjusted++;
+    });
+    const completed = { ...count, items, status: 'completed', completedAt: now };
+    countStore.put({ ...completed, varianceReport: window.TanaCalc.buildVarianceReport(completed) });
+    return {
+        total: items.length,
+        match: items.filter(i => i.actualQuantity === i.systemQuantity).length,
+        adjusted,
+    };
 }
 
 async function cancelCount() {
     if (!activeCountId) return;
-
-    const confirmed = await showConfirm('棚卸を中止しますか？入力済みのデータは破棄されます。');
-    if (!confirmed) return;
-
-    await dbDelete('inventory_counts', activeCountId);
-    activeCountId = null;
-    showToast('棚卸を中止しました', 'info');
-    await loadInventoryTab();
+    const countId = activeCountId;
+    await runExclusive('cancel-count', async () => {
+        const confirmed = await showConfirm('棚卸を中止しますか？入力済みのデータは破棄されます。');
+        if (!confirmed) return;
+        try {
+            await runWriteTx('inventory_counts', (tx, ctx) => {
+                const store = tx.objectStore('inventory_counts');
+                const req = store.get(countId);
+                req.onsuccess = ctx.guard(() => {
+                    if (!req.result || req.result.status !== 'in_progress') throw new Error('この棚卸は既に完了または中止されています');
+                    store.delete(countId);
+                });
+            });
+            activeCountId = null;
+            showToast('棚卸を中止しました', 'info');
+        } catch (err) {
+            console.error('Failed to cancel count:', err);
+            showToast(err && /棚卸/.test(err.message) ? err.message : '中止に失敗しました', 'error');
+        }
+        await loadInventoryTab();
+    });
 }
 
 // =============================================================================
@@ -1663,139 +1893,39 @@ async function cancelCount() {
 // =============================================================================
 
 async function loadDashboard() {
+    const isCurrent = beginRender('dashboard');
     const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
 
     const products = await dbGetAll('products');
-    const activeProducts = products.filter(p => p.isActive !== false);
     const transactions = await dbGetAll('stock_transactions');
+    const lastExport = await getSetting('last_export_time');
+    if (!isCurrent()) return;
+    const activeProducts = products.filter(p => p.isActive !== false);
+    const activeMap = new Map(activeProducts.map(p => [p.id, p]));
+    const stockMap = TanaCalc.buildStockMap(transactions);
 
-    // Calculate stock for each product
-    const stockMap = {};
-    transactions.forEach(tx => {
-        if (!stockMap[tx.productId]) stockMap[tx.productId] = 0;
-        stockMap[tx.productId] += tx.quantity;
-    });
-
-    // Build product stock info array
-    const productStockInfo = activeProducts.map(p => ({
-        ...p,
-        currentStock: stockMap[p.id] || 0,
-    }));
-
-    // --- Summary Cards ---
-    const totalProducts = activeProducts.length;
-    const totalStock = Object.values(stockMap).reduce((a, b) => a + b, 0);
+    // --- Summary Cards ---（在庫総数は有効な商品だけを数える。削除した商品の在庫は入れない）
+    const totalStock = activeProducts.reduce((sum, p) => sum + (stockMap[p.id] || 0), 0);
     const totalProductsEl = document.getElementById('dashboard-total-products');
     const totalStockEl = document.getElementById('dashboard-total-stock');
-    if (totalProductsEl) totalProductsEl.textContent = totalProducts;
+    if (totalProductsEl) totalProductsEl.textContent = activeProducts.length;
     if (totalStockEl) totalStockEl.textContent = totalStock;
 
-    // --- Low Stock Alerts ---
-    let lowStockAlerts = [];
-    if (TanaCalc && TanaCalc.getLowStockAlerts) {
-        const alertProducts = TanaCalc.getLowStockAlerts(activeProducts, stockMap);
-        lowStockAlerts = alertProducts.map(p => ({
-            ...p,
-            currentStock: stockMap[p.id] || 0,
-        }));
-    } else {
-        lowStockAlerts = productStockInfo.filter(p => p.currentStock < (p.minStock || 0));
-    }
+    renderLowStockAlerts(TanaCalc.getLowStockAlerts(activeProducts, stockMap)
+        .map(p => ({ ...p, currentStock: stockMap[p.id] || 0 })));
 
-    const lowStockEl = document.getElementById('dashboard-low-stock');
-    const lowStockCountEl = document.getElementById('dashboard-low-stock-count');
-    if (lowStockCountEl) lowStockCountEl.textContent = lowStockAlerts.length;
-
-    if (lowStockEl) {
-        if (lowStockAlerts.length === 0) {
-            lowStockEl.innerHTML = '<div class="empty-state"><p>在庫不足の商品はありません</p></div>';
-        } else {
-            let html = '<div class="alert-list">';
-            lowStockAlerts.forEach(item => {
-                html += '<div class="alert-item alert-warning clickable-item" data-product-id="' + item.id + '">'
-                    + '<div class="alert-product">' + esc(item.name) + '</div>'
-                    + '<div class="alert-detail">'
-                    + '現在: ' + item.currentStock + ' ' + esc(item.unit || '個')
-                    + ' / 最低: ' + (item.minStock || 0) + ' ' + esc(item.unit || '個')
-                    + '</div>'
-                    + '</div>';
-            });
-            html += '</div>';
-            lowStockEl.innerHTML = html;
-        }
-    }
-
-    // --- Expiry Alerts ---
-    let expiryAlerts = [];
-    if (TanaCalc && TanaCalc.getExpiryAlerts) {
-        // Build stockByLotMap: { productId: [{lotNumber, expiryDate, quantity}] }
-        const stockByLotMap = {};
-        transactions.filter(tx => tx.expiryDate).forEach(tx => {
-            if (!stockByLotMap[tx.productId]) stockByLotMap[tx.productId] = [];
-            stockByLotMap[tx.productId].push({
-                lotNumber: tx.lotNumber || '',
-                expiryDate: tx.expiryDate,
-                quantity: tx.quantity,
-            });
-        });
-        const expiryProducts = activeProducts.filter(p => p.trackExpiry);
-        const rawAlerts = TanaCalc.getExpiryAlerts(stockByLotMap, expiryProducts);
-        expiryAlerts = rawAlerts.map(a => {
-            const product = activeProducts.find(p => p.id === a.productId);
-            return {
-                ...a,
-                productName: product ? product.name : '(不明)',
-            };
-        });
-    } else {
-        // Manual fallback: find transactions with expiry within 90 days
-        const now = new Date();
-        const threshold = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
-        const expiryTx = transactions.filter(tx => {
-            if (!tx.expiryDate) return false;
-            const expDate = new Date(tx.expiryDate);
-            return expDate <= threshold;
-        });
-        expiryAlerts = expiryTx.map(tx => {
-            const product = activeProducts.find(p => p.id === tx.productId);
-            return {
-                productName: product ? product.name : '(不明)',
-                expiryDate: tx.expiryDate,
-                lotNumber: tx.lotNumber || '',
-            };
-        });
-    }
-
-    const expiryEl = document.getElementById('dashboard-expiry');
-    const expiryCountEl = document.getElementById('dashboard-expiry-count');
-    if (expiryCountEl) expiryCountEl.textContent = expiryAlerts.length;
-
-    if (expiryEl) {
-        if (expiryAlerts.length === 0) {
-            expiryEl.innerHTML = '<div class="empty-state"><p>期限切れの心配はありません</p></div>';
-        } else {
-            let html = '<div class="alert-list">';
-            expiryAlerts.forEach(item => {
-                const productName = item.productName || item.name || '';
-                html += '<div class="alert-item alert-expiry clickable-item" data-product-id="' + item.productId + '">'
-                    + '<div class="alert-product">' + esc(productName) + '</div>'
-                    + '<div class="alert-detail">'
-                    + '期限: ' + esc(item.expiryDate)
-                    + (item.lotNumber ? ' / ロット: ' + esc(item.lotNumber) : '')
-                    + '</div>'
-                    + '</div>';
-            });
-            html += '</div>';
-            expiryEl.innerHTML = html;
-        }
-    }
+    // --- Expiry Alerts ---（先に期限の来るロットから使った後の残り。使い切ったロットは出さない）
+    const lotMap = TanaCalc.buildLotBalanceMap(transactions.filter(tx => activeMap.has(tx.productId)));
+    const expiryAlerts = TanaCalc.getExpiryAlerts(lotMap, activeProducts.filter(p => p.trackExpiry), new Date(), defaultExpiryAlertDays)
+        .map(a => ({ ...a, productName: activeMap.get(a.productId).name }));
+    renderExpiryAlerts(expiryAlerts);
 
     // --- Recent Transactions ---
-    const recentTx = transactions
+    const str = (v) => (typeof v === 'string' ? v : '');
+    const recentTx = [...transactions]
         .sort((a, b) => {
-            if (a.date !== b.date) return b.date.localeCompare(a.date);
-            return (b.createdAt || '').localeCompare(a.createdAt || '');
+            if (str(a.date) !== str(b.date)) return str(b.date).localeCompare(str(a.date));
+            return str(b.createdAt).localeCompare(str(a.createdAt));
         })
         .slice(0, 10);
 
@@ -1804,45 +1934,86 @@ async function loadDashboard() {
         if (recentTx.length === 0) {
             recentEl.innerHTML = '<div class="empty-state"><p>取引履歴がありません</p></div>';
         } else {
-            const productMap = {};
-            activeProducts.forEach(p => { productMap[p.id] = p; });
-
-            let html = '';
-            recentTx.forEach(tx => {
-                const product = productMap[tx.productId];
-                const productName = product ? product.name : '(削除された商品)';
-                html += renderTransactionItem(tx, productName);
-            });
-            recentEl.innerHTML = html;
+            recentEl.innerHTML = recentTx.map(tx => {
+                const product = activeMap.get(tx.productId);
+                return renderTransactionItem(tx, product ? product.name : '(削除された商品)');
+            }).join('');
         }
     }
 
-    // --- Backup Reminder ---
-    const lastExport = await getSetting('last_export_time');
+    renderBackupReminder(lastExport);
+}
+
+function renderLowStockAlerts(lowStockAlerts) {
+    const lowStockEl = document.getElementById('dashboard-low-stock');
+    const lowStockCountEl = document.getElementById('dashboard-low-stock-count');
+    if (lowStockCountEl) lowStockCountEl.textContent = lowStockAlerts.length;
+    if (!lowStockEl) return;
+    if (lowStockAlerts.length === 0) {
+        lowStockEl.innerHTML = '<div class="empty-state"><p>在庫不足の商品はありません</p></div>';
+        return;
+    }
+    let html = '<div class="alert-list">';
+    lowStockAlerts.forEach(item => {
+        const unit = esc(item.unit || '個');
+        html += '<div class="alert-item alert-warning clickable-item" data-product-id="' + esc(item.id) + '">'
+            + '<div class="alert-product">' + esc(item.name) + '</div>'
+            + '<div class="alert-detail">'
+            + '現在: ' + num(item.currentStock) + ' ' + unit
+            + ' / 最低: ' + num(item.minStock) + ' ' + unit
+            + '</div>'
+            + '</div>';
+    });
+    lowStockEl.innerHTML = html + '</div>';
+}
+
+function renderExpiryAlerts(expiryAlerts) {
+    const expiryEl = document.getElementById('dashboard-expiry');
+    const expiryCountEl = document.getElementById('dashboard-expiry-count');
+    if (expiryCountEl) expiryCountEl.textContent = expiryAlerts.length;
+    if (!expiryEl) return;
+    if (expiryAlerts.length === 0) {
+        expiryEl.innerHTML = '<div class="empty-state"><p>期限切れの心配はありません</p></div>';
+        return;
+    }
+    let html = '<div class="alert-list">';
+    expiryAlerts.forEach(item => {
+        html += '<div class="alert-item alert-expiry clickable-item" data-product-id="' + esc(item.productId) + '">'
+            + '<div class="alert-product">' + esc(item.productName || '') + '</div>'
+            + '<div class="alert-detail">'
+            + '期限: ' + esc(item.expiryDate)
+            + (item.lotNumber ? ' / ロット: ' + esc(item.lotNumber) : '')
+            + ' / 残り ' + num(item.quantity)
+            + '</div>'
+            + '</div>';
+    });
+    expiryEl.innerHTML = html + '</div>';
+}
+
+function renderBackupReminder(lastExport) {
     const backupEl = document.getElementById('dashboard-backup-reminder');
-    if (backupEl) {
-        if (lastExport) {
-            const lastExportDate = new Date(lastExport);
-            const daysSince = Math.floor((Date.now() - lastExportDate.getTime()) / (1000 * 60 * 60 * 24));
-            if (daysSince > 30) {
-                backupEl.innerHTML = '<div class="alert-item alert-warning">'
-                    + '<div class="alert-product">バックアップのお知らせ</div>'
-                    + '<div class="alert-detail">最後のエクスポートから ' + daysSince + ' 日経過しています。'
-                    + 'データのバックアップをお勧めします。</div>'
-                    + '</div>';
-                backupEl.hidden = false;
-            } else {
-                backupEl.hidden = true;
-            }
-        } else {
+    if (!backupEl) return;
+    const lastExportDate = lastExport ? new Date(lastExport) : null;
+    if (lastExportDate && !isNaN(lastExportDate)) {
+        const daysSince = Math.floor((Date.now() - lastExportDate.getTime()) / (1000 * 60 * 60 * 24));
+        if (daysSince > 30) {
             backupEl.innerHTML = '<div class="alert-item alert-warning">'
                 + '<div class="alert-product">バックアップのお知らせ</div>'
-                + '<div class="alert-detail">まだデータのバックアップが行われていません。'
-                + '設定画面からエクスポートしてください。</div>'
+                + '<div class="alert-detail">最後のエクスポートから ' + daysSince + ' 日経過しています。'
+                + 'データのバックアップをお勧めします。</div>'
                 + '</div>';
             backupEl.hidden = false;
+        } else {
+            backupEl.hidden = true;
         }
+        return;
     }
+    backupEl.innerHTML = '<div class="alert-item alert-warning">'
+        + '<div class="alert-product">バックアップのお知らせ</div>'
+        + '<div class="alert-detail">まだデータのバックアップが行われていません。'
+        + '設定画面からエクスポートしてください。</div>'
+        + '</div>';
+    backupEl.hidden = false;
 }
 
 // =============================================================================
@@ -1850,16 +2021,8 @@ async function loadDashboard() {
 // =============================================================================
 
 async function loadReports(subTab) {
-    if (!currentSubTab['reports']) {
-        currentSubTab['reports'] = 'report-stock';
-    }
-    if (subTab) {
-        currentSubTab['reports'] = subTab;
-    }
-
-    switchSubTab('reports', currentSubTab['reports']);
-
-    switch (currentSubTab['reports']) {
+    const shown = showSubTab('reports', subTab || currentSubTab['reports'] || 'report-stock');
+    switch (shown) {
         case 'report-stock':
             await loadStockReport();
             break;
@@ -1876,40 +2039,36 @@ async function loadReports(subTab) {
 }
 
 async function loadStockReport() {
+    const isCurrent = beginRender('report-stock');
     const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
 
     const products = await dbGetAll('products');
-    const activeProducts = products.filter(p => p.isActive !== false);
     const transactions = await dbGetAll('stock_transactions');
+    if (!isCurrent()) return;
+    const activeProducts = products.filter(p => p.isActive !== false);
 
-    // Apply category filter
     const categoryEl = document.getElementById('stock-report-category');
     const category = categoryEl ? categoryEl.value : '';
-    const filteredProducts = TanaCalc ? TanaCalc.filterByCategory(activeProducts, category) : activeProducts;
+    const filteredProducts = TanaCalc.filterByCategory(activeProducts, category);
 
-    let reportData = TanaCalc ? TanaCalc.buildStockSummaryReport(filteredProducts, transactions) : [];
+    const reportData = TanaCalc.buildStockSummaryReport(filteredProducts, transactions);
 
-    // Apply sort
     const sortEl = document.getElementById('stock-report-sort');
     const sortValue = sortEl ? sortEl.value : 'name';
     if (sortValue === 'name') {
-        reportData.sort((a, b) => (a.productName || '').localeCompare(b.productName || '', 'ja'));
+        reportData.sort((a, b) => String(a.productName || '').localeCompare(String(b.productName || ''), 'ja'));
     } else if (sortValue === 'stock-asc') {
         reportData.sort((a, b) => a.currentStock - b.currentStock);
     } else if (sortValue === 'stock-desc') {
         reportData.sort((a, b) => b.currentStock - a.currentStock);
     } else if (sortValue === 'value') {
-        const txByProduct = {};
+        const txByProduct = new Map();
         transactions.forEach(tx => {
-            if (!txByProduct[tx.productId]) txByProduct[tx.productId] = [];
-            txByProduct[tx.productId].push(tx);
+            if (!txByProduct.has(tx.productId)) txByProduct.set(tx.productId, []);
+            txByProduct.get(tx.productId).push(tx);
         });
-        reportData.sort((a, b) => {
-            const valA = TanaCalc ? TanaCalc.calculateStockValue(txByProduct[a.productId] || []) : 0;
-            const valB = TanaCalc ? TanaCalc.calculateStockValue(txByProduct[b.productId] || []) : 0;
-            return valB - valA;
-        });
+        const valueOf = new Map(reportData.map(r => [r.productId, TanaCalc.calculateStockValue(txByProduct.get(r.productId) || [])]));
+        reportData.sort((a, b) => valueOf.get(b.productId) - valueOf.get(a.productId));
     }
 
     const containerEl = document.getElementById('stock-report-table');
@@ -1926,18 +2085,16 @@ async function loadStockReport() {
         + '<th>現在庫</th><th>最低在庫</th><th>状態</th>'
         + '</tr></thead><tbody>';
 
+    const STATUS_VIEW = { zero: '欠品', low: '不足', normal: '正常' };
     reportData.forEach(row => {
-        const statusLabel = row.status === 'zero' ? '欠品'
-            : row.status === 'low' ? '不足' : '正常';
-        const statusClass = 'status-' + row.status;
-        const categoryLabel = TanaCalc ? TanaCalc.getCategoryLabel(row.category) : (row.category || '');
-        html += '<tr class="clickable-row" data-product-id="' + (row.productId || '') + '">'
+        const status = Object.prototype.hasOwnProperty.call(STATUS_VIEW, row.status) ? row.status : 'normal';
+        html += '<tr class="clickable-row" data-product-id="' + esc(row.productId || '') + '">'
             + '<td>' + esc(row.productCode || '') + '</td>'
             + '<td>' + esc(row.productName || '') + '</td>'
-            + '<td>' + esc(categoryLabel) + '</td>'
-            + '<td>' + row.currentStock + ' ' + esc(row.unit || '') + '</td>'
-            + '<td>' + row.minStock + '</td>'
-            + '<td><span class="' + statusClass + '">' + statusLabel + '</span></td>'
+            + '<td>' + esc(TanaCalc.getCategoryLabel(row.category)) + '</td>'
+            + '<td>' + num(row.currentStock) + ' ' + esc(row.unit || '') + '</td>'
+            + '<td>' + num(row.minStock) + '</td>'
+            + '<td><span class="status-' + status + '">' + STATUS_VIEW[status] + '</span></td>'
             + '</tr>';
     });
 
@@ -1946,43 +2103,29 @@ async function loadStockReport() {
 }
 
 async function loadHistoryReport() {
+    const isCurrent = beginRender('report-history');
     const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
 
     const products = await dbGetAll('products');
     const transactions = await dbGetAll('stock_transactions');
+    if (!isCurrent()) return;
 
-    // Populate product filter dropdown
+    // 商品の選択肢は毎回作り直す（後から登録した商品を出す）
     const productFilterEl = document.getElementById('report-history-product');
-    if (productFilterEl && productFilterEl.options.length <= 1) {
-        const activeProducts = products.filter(p => p.isActive !== false);
-        activeProducts.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ja'));
-        const currentVal = productFilterEl.value;
-        productFilterEl.innerHTML = '<option value="">すべて</option>';
-        activeProducts.forEach(p => {
-            const option = document.createElement('option');
-            option.value = p.id;
-            option.textContent = p.name;
-            productFilterEl.appendChild(option);
-        });
-        if (currentVal) productFilterEl.value = currentVal;
-    }
+    fillProductSelect(productFilterEl, sortedActiveProducts(products), 'すべて', p => String(p.name || ''));
 
-    // Get filter values
     const dateFromEl = document.getElementById('report-history-date-from');
     const dateToEl = document.getElementById('report-history-date-to');
-    const dateFrom = dateFromEl ? dateFromEl.value : '';
-    const dateTo = dateToEl ? dateToEl.value : '';
-    const productId = productFilterEl ? productFilterEl.value : '';
     const typeFilterEl = document.getElementById('report-history-type');
+    const productId = productFilterEl ? productFilterEl.value : '';
     const transactionType = typeFilterEl ? typeFilterEl.value : '';
 
-    const reportData = TanaCalc ? TanaCalc.buildTransactionReport(transactions, products, {
-        dateFrom: dateFrom,
-        dateTo: dateTo,
+    const reportData = TanaCalc.buildTransactionReport(transactions, products, {
+        dateFrom: dateFromEl ? dateFromEl.value : '',
+        dateTo: dateToEl ? dateToEl.value : '',
         productId: productId || undefined,
         transactionType: transactionType || undefined,
-    }) : [];
+    });
 
     const containerEl = document.getElementById('history-report-table');
     if (!containerEl) return;
@@ -1992,14 +2135,6 @@ async function loadHistoryReport() {
         return;
     }
 
-    const typeLabels = {
-        receive: '入庫',
-        use: '使用',
-        sell: '販売',
-        adjust: '棚卸調整',
-        dispose: '廃棄',
-    };
-
     let html = '<table class="report-table">'
         + '<thead><tr>'
         + '<th>日付</th><th>商品名</th><th>種類</th>'
@@ -2007,13 +2142,14 @@ async function loadHistoryReport() {
         + '</tr></thead><tbody>';
 
     reportData.forEach(row => {
-        const typeLabel = typeLabels[row.transactionType] || row.transactionType;
-        const sign = row.quantity >= 0 ? '+' : '';
-        html += '<tr class="clickable-row" data-product-id="' + (row.productId || '') + '">'
+        const view = Object.prototype.hasOwnProperty.call(TX_TYPE_VIEW, row.transactionType)
+            ? TX_TYPE_VIEW[row.transactionType].label : String(row.transactionType || '');
+        const qty = TanaCalc.quantityOf(row);
+        html += '<tr class="clickable-row" data-product-id="' + esc(row.productId || '') + '">'
             + '<td>' + esc(row.date || '') + '</td>'
             + '<td>' + esc(row.productName || '') + '</td>'
-            + '<td>' + typeLabel + '</td>'
-            + '<td>' + sign + row.quantity + '</td>'
+            + '<td>' + esc(view) + '</td>'
+            + '<td>' + (qty >= 0 ? '+' : '') + qty + '</td>'
             + '<td>' + esc(row.lotNumber || '') + '</td>'
             + '<td>' + esc(row.notes || '') + '</td>'
             + '</tr>';
@@ -2023,15 +2159,16 @@ async function loadHistoryReport() {
     containerEl.innerHTML = html;
 }
 
+const EXPIRY_STATUS_LABELS = { expired: '期限切れ', warning: '注意', normal: '正常' };
+
 async function loadExpiryReport() {
-    const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
+    const isCurrent = beginRender('report-expiry');
     const products = await dbGetAll('products');
-    const activeProducts = products.filter(p => p.isActive !== false);
     const transactions = await dbGetAll('stock_transactions');
+    if (!isCurrent()) return;
+    const activeProducts = products.filter(p => p.isActive !== false);
 
-    const reportData = TanaCalc ? TanaCalc.buildExpiryReport(transactions, activeProducts) : [];
+    const reportData = window.TanaCalc.buildExpiryReport(transactions, activeProducts, new Date(), defaultExpiryAlertDays);
 
     const containerEl = document.getElementById('expiry-report-table');
     if (!containerEl) return;
@@ -2048,20 +2185,14 @@ async function loadExpiryReport() {
         + '</tr></thead><tbody>';
 
     reportData.forEach(row => {
-        const statusLabels = {
-            expired: '期限切れ',
-            critical: '期限間近',
-            warning: '注意',
-            normal: '正常',
-        };
-        const statusLabel = statusLabels[row.status] || row.status;
-        const statusClass = 'expiry-' + row.status;
-        html += '<tr class="' + statusClass + ' clickable-row" data-product-id="' + (row.productId || '') + '">'
+        const status = Object.prototype.hasOwnProperty.call(EXPIRY_STATUS_LABELS, row.status) ? row.status : 'normal';
+        // 行のクラスは expiry-row-*（expiry-* はバッジの見た目で、tr に付けると行が崩れる）
+        html += '<tr class="expiry-row-' + status + ' clickable-row" data-product-id="' + esc(row.productId || '') + '">'
             + '<td>' + esc(row.productName || '') + '</td>'
             + '<td>' + esc(row.lotNumber || '') + '</td>'
             + '<td>' + esc(row.expiryDate || '') + '</td>'
-            + '<td>' + row.daysUntil + ' 日</td>'
-            + '<td><span class="' + statusClass + '-badge">' + statusLabel + '</span></td>'
+            + '<td>' + num(row.daysUntil) + ' 日</td>'
+            + '<td><span class="expiry-' + status + '-badge">' + EXPIRY_STATUS_LABELS[status] + '</span></td>'
             + '</tr>';
     });
 
@@ -2070,32 +2201,30 @@ async function loadExpiryReport() {
 }
 
 async function loadVarianceReport() {
-    const TanaCalc = window.TanaCalc;
-    const esc = TanaCalc ? TanaCalc.escapeHtml : (s) => s;
-
+    const isCurrent = beginRender('report-variance');
     const counts = await dbGetAll('inventory_counts');
+    if (!isCurrent()) return;
+    const str = (v) => (typeof v === 'string' ? v : '');
     const completedCounts = counts
         .filter(c => c.status === 'completed')
-        .sort((a, b) => (b.countDate || '').localeCompare(a.countDate || ''));
+        .sort((a, b) => str(b.countDate).localeCompare(str(a.countDate)));
 
     const containerEl = document.getElementById('variance-report-table');
     const selectorEl = document.getElementById('variance-session-select');
     if (!containerEl) return;
 
-    // Populate selector
     if (selectorEl) {
         const currentValue = selectorEl.value;
         selectorEl.innerHTML = '<option value="">棚卸を選択</option>';
         completedCounts.forEach(count => {
             const option = document.createElement('option');
             option.value = count.id;
-            option.textContent = count.countDate + ' (' + (count.items ? count.items.length : 0) + ' 品目)';
+            option.textContent = str(count.countDate) + ' (' + (Array.isArray(count.items) ? count.items.length : 0) + ' 品目)';
             selectorEl.appendChild(option);
         });
-        if (currentValue) selectorEl.value = currentValue;
+        selectorEl.value = completedCounts.some(c => c.id === currentValue) ? currentValue : '';
     }
 
-    // Get selected count
     const selectedId = selectorEl ? selectorEl.value : '';
     if (!selectedId) {
         containerEl.innerHTML = '<div class="empty-state"><p>棚卸を選択してください</p></div>';
@@ -2103,14 +2232,9 @@ async function loadVarianceReport() {
     }
 
     const selectedCount = completedCounts.find(c => c.id === selectedId);
-    if (!selectedCount || !selectedCount.items) {
+    if (!selectedCount || !Array.isArray(selectedCount.items)) {
         containerEl.innerHTML = '<div class="empty-state"><p>データがありません</p></div>';
         return;
-    }
-
-    let reportData = selectedCount.items;
-    if (TanaCalc && TanaCalc.buildVarianceReport) {
-        reportData = TanaCalc.buildVarianceReport(selectedCount);
     }
 
     let html = '<table class="report-table">'
@@ -2119,17 +2243,16 @@ async function loadVarianceReport() {
         + '<th>理論在庫</th><th>実在庫</th><th>差異</th>'
         + '</tr></thead><tbody>';
 
-    const items = Array.isArray(reportData) ? reportData : (reportData.items || selectedCount.items);
-    items.forEach(item => {
-        const diff = (item.actualQuantity || 0) - (item.systemQuantity || 0);
-        const diffSign = diff > 0 ? '+' : '';
-        const diffClass = diff !== 0 ? 'variance-diff' : '';
-        html += '<tr class="' + diffClass + ' clickable-row" data-product-id="' + (item.productId || '') + '">'
+    window.TanaCalc.buildVarianceReport(selectedCount).items.forEach(item => {
+        const system = num(item.systemQuantity);
+        const actual = num(item.actualQuantity);
+        const diff = actual - system;
+        html += '<tr class="' + (diff !== 0 ? 'variance-diff' : '') + ' clickable-row" data-product-id="' + esc(item.productId || '') + '">'
             + '<td>' + esc(item.productName || '') + '</td>'
             + '<td>' + esc(item.productCode || '') + '</td>'
-            + '<td>' + (item.systemQuantity || 0) + '</td>'
-            + '<td>' + (item.actualQuantity || 0) + '</td>'
-            + '<td>' + diffSign + diff + '</td>'
+            + '<td>' + system + '</td>'
+            + '<td>' + actual + '</td>'
+            + '<td>' + (diff > 0 ? '+' : '') + diff + '</td>'
             + '</tr>';
     });
 
@@ -2141,20 +2264,26 @@ async function loadVarianceReport() {
 // 15. Settings
 // =============================================================================
 
+/** 在庫設定を画面の動きに写す（壊れた値は既定値に直す） */
+function applyInventorySettings(raw) {
+    const inv = window.TanaCalc.normalizeInventorySettings(raw);
+    scanSoundEnabled = inv.scanSoundEnabled;
+    defaultTransactionType = inv.defaultTransactionType;
+    defaultExpiryAlertDays = inv.expiryWarningDays;
+    return inv;
+}
+
 async function initAppSettings() {
-    const invSettings = await getSetting('inventory_settings');
-    if (invSettings) {
-        scanSoundEnabled = invSettings.scanSoundEnabled !== false;
-        defaultTransactionType = invSettings.defaultTransactionType || 'receive';
-    }
+    applyInventorySettings(await getSetting('inventory_settings'));
 }
 
 async function loadSettings() {
+    const isCurrent = beginRender('settings');
     // Load business info (旧 clinic_info からのマイグレーション)
     let businessInfo = await getSetting('business_info');
     if (!businessInfo) {
         const legacy = await getSetting('clinic_info');
-        if (legacy) {
+        if (legacy && typeof legacy === 'object') {
             businessInfo = {
                 businessName: legacy.clinicName || '',
                 contactName: legacy.ownerName || '',
@@ -2165,46 +2294,43 @@ async function loadSettings() {
             await saveSetting('business_info', businessInfo);
         }
     }
-    if (businessInfo) {
-        const setVal = (id, val) => {
-            const el = document.getElementById(id);
-            if (el) el.value = val || '';
-        };
-        setVal('business-name', businessInfo.businessName);
-        setVal('contact-name', businessInfo.contactName);
-        setVal('zip-code', businessInfo.zipCode);
-        setVal('address', businessInfo.address);
-        setVal('phone', businessInfo.phone);
-    }
-
-    // Load inventory settings
     const invSettings = await getSetting('inventory_settings');
-    if (invSettings) {
-        const el = document.getElementById('setting-low-stock-threshold');
-        if (el) el.value = invSettings.lowStockThreshold || '';
-        const expiryEl = document.getElementById('default-expiry-alert-days');
-        if (expiryEl) expiryEl.value = invSettings.expiryWarningDays || 30;
-
-        scanSoundEnabled = invSettings.scanSoundEnabled !== false;
-        const scanSoundEl = document.getElementById('scan-sound-enabled');
-        if (scanSoundEl) scanSoundEl.checked = scanSoundEnabled;
-
-        defaultTransactionType = invSettings.defaultTransactionType || 'receive';
-        const defaultTxEl = document.getElementById('default-transaction-type');
-        if (defaultTxEl) defaultTxEl.value = defaultTransactionType;
-    }
-
-    // Load notification setting
     const notifEnabled = await getSetting('notification_enabled');
+    const lastExport = await getSetting('last_export_time');
+    const products = await dbGetAll('products');
+    const transactions = await dbGetAll('stock_transactions');
+    const counts = await dbGetAll('inventory_counts');
+    if (!isCurrent()) return;
+
+    // 保存が無い項目は空・既定値に戻す（全削除の後に前の値を残さない）
+    const info = businessInfo && typeof businessInfo === 'object' ? businessInfo : {};
+    const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.value = typeof val === 'string' ? val : '';
+    };
+    setVal('business-name', info.businessName);
+    setVal('contact-name', info.contactName);
+    setVal('zip-code', info.zipCode);
+    setVal('address', info.address);
+    setVal('phone', info.phone);
+
+    const inv = applyInventorySettings(invSettings);
+    const thresholdEl = document.getElementById('setting-low-stock-threshold');
+    if (thresholdEl) thresholdEl.value = inv.lowStockThreshold;
+    const expiryEl = document.getElementById('default-expiry-alert-days');
+    if (expiryEl) expiryEl.value = inv.expiryWarningDays;
+    const scanSoundEl = document.getElementById('scan-sound-enabled');
+    if (scanSoundEl) scanSoundEl.checked = inv.scanSoundEnabled;
+    const defaultTxEl = document.getElementById('default-transaction-type');
+    if (defaultTxEl) defaultTxEl.value = inv.defaultTransactionType;
+
     const notifEl = document.getElementById('setting-notify-enabled');
     if (notifEl) notifEl.checked = notifEnabled !== false;
 
-    // Load last export time
-    const lastExport = await getSetting('last_export_time');
     const lastExportEl = document.getElementById('setting-last-export');
     if (lastExportEl) {
-        if (lastExport) {
-            const d = new Date(lastExport);
+        const d = lastExport ? new Date(lastExport) : null;
+        if (d && !isNaN(d)) {
             lastExportEl.textContent = '最終エクスポート: '
                 + d.getFullYear() + '/'
                 + String(d.getMonth() + 1).padStart(2, '0') + '/'
@@ -2216,14 +2342,9 @@ async function loadSettings() {
         }
     }
 
-    // Show data counts
-    const products = await dbGetAll('products');
-    const transactions = await dbGetAll('stock_transactions');
-    const counts = await dbGetAll('inventory_counts');
-
     const dataCountEl = document.getElementById('setting-data-counts');
     if (dataCountEl) {
-        dataCountEl.innerHTML = '商品: ' + products.filter(p => p.isActive !== false).length + ' 件'
+        dataCountEl.textContent = '商品: ' + products.filter(p => p.isActive !== false).length + ' 件'
             + ' / 取引: ' + transactions.length + ' 件'
             + ' / 棚卸: ' + counts.length + ' 件';
     }
@@ -2243,28 +2364,41 @@ async function saveBusinessInfo() {
         phone: getValue('phone'),
     };
 
-    await saveSetting('business_info', businessInfo);
-    showToast('事業者情報を保存しました', 'success');
+    try {
+        await saveSetting('business_info', businessInfo);
+        showToast('事業者情報を保存しました', 'success');
+    } catch (err) {
+        console.error('Failed to save business info:', err);
+        showToast('保存に失敗しました', 'error');
+    }
 }
 
 async function saveInventorySettings() {
-    const thresholdEl = document.getElementById('setting-low-stock-threshold');
-    const expiryEl = document.getElementById('default-expiry-alert-days');
+    const TanaCalc = window.TanaCalc;
+    const threshold = readIntField('setting-low-stock-threshold', '在庫アラートの閾値', 0, TanaCalc.MAX_QUANTITY);
+    const expiry = readIntField('default-expiry-alert-days', '期限アラート日数', TanaCalc.DEFAULT_EXPIRY_ALERT_DAYS, TanaCalc.MAX_EXPIRY_ALERT_DAYS);
+    const firstError = [threshold, expiry].find(r => r.error);
+    if (firstError) {
+        showToast(firstError.error, 'error');
+        return;
+    }
     const scanSoundEl = document.getElementById('scan-sound-enabled');
     const defaultTxEl = document.getElementById('default-transaction-type');
-
-    const invSettings = {
-        lowStockThreshold: thresholdEl ? parseInt(thresholdEl.value) || 0 : 0,
-        expiryWarningDays: expiryEl ? parseInt(expiryEl.value) || 30 : 30,
+    const invSettings = TanaCalc.normalizeInventorySettings({
+        lowStockThreshold: threshold.value,
+        expiryWarningDays: expiry.value,
         scanSoundEnabled: scanSoundEl ? scanSoundEl.checked : true,
         defaultTransactionType: defaultTxEl ? defaultTxEl.value : 'receive',
-    };
+    });
 
-    scanSoundEnabled = invSettings.scanSoundEnabled;
-    defaultTransactionType = invSettings.defaultTransactionType;
-
-    await saveSetting('inventory_settings', invSettings);
-    showToast('在庫設定を保存しました', 'success');
+    try {
+        await saveSetting('inventory_settings', invSettings);
+        applyInventorySettings(invSettings);
+        showToast('在庫設定を保存しました', 'success');
+    } catch (err) {
+        console.error('Failed to save inventory settings:', err);
+        showToast('保存に失敗しました', 'error');
+    }
 }
 
 // Data management
@@ -2275,7 +2409,8 @@ async function exportData() {
         const counts = await dbGetAll('inventory_counts');
 
         // settings をオブジェクト形式で収集（pado パターン）
-        const settingKeys = ['business_info', 'inventory_settings'];
+        // インポートで受け付ける設定と同じキー（通知の ON/OFF も戻せるように）
+        const settingKeys = ['business_info', 'inventory_settings', 'notification_enabled'];
         const settings = {};
         for (const key of settingKeys) {
             const val = await getSetting(key);
@@ -2331,149 +2466,182 @@ async function exportData() {
     }
 }
 
-async function importData(event) {
-    const file = event.target.files[0];
-    if (!file) return;
+/** P-NNNN の最大の番号（形の違うコードは数えない） */
+function maxProductCodeNumber(codes) {
+    return codes.reduce((max, code) => {
+        const m = typeof code === 'string' ? /^P-(\d{4})$/.exec(code) : null;
+        return m ? Math.max(max, Number(m[1])) : max;
+    }, 0);
+}
 
-    let data;
+/**
+ * 検証済みのデータを1つのトランザクションで書く。読み取り（既存の商品・進行中の棚卸）・確かめ・書き込みを
+ * 同じトランザクションで行い、続けられないときは何も書かずに取り消す。
+ * - 取引の商品が、ファイルにも DB にも無ければ取り消す（確認の間に別のタブで消された場合も）
+ * - 進行中の棚卸が2件以上になるなら取り消す
+ * - 既存の有効な商品（上書きされないもの）と商品コードが重なる有効な商品は、P-NNNN の最大値＋1 から振り直す
+ * @param {object} data - validateImportData の data
+ * @param {object} [opts] - {skipExisting: true} で既存の id を書かない（サンプルの読み込み）。{markInitialized: true}
+ * @returns {Promise<{written: object, renumbered: Array}>}
+ */
+function writeImportTx(data, opts) {
+    const options = opts || {};
+    const stores = ['products', 'stock_transactions', 'inventory_counts', 'app_settings'];
+    return runWriteTx(stores, (tx, ctx) => {
+        const productStore = tx.objectStore('products');
+        const countStore = tx.objectStore('inventory_counts');
+        const productsReq = productStore.getAll();
+        productsReq.onsuccess = ctx.guard(() => {
+            const countsReq = countStore.getAll();
+            countsReq.onsuccess = ctx.guard(() => {
+                ctx.result = applyImport(tx, data, options, productsReq.result, countsReq.result);
+            });
+        });
+    });
+}
+
+function applyImport(tx, data, options, existingProducts, existingCounts) {
+    const existingById = new Map(existingProducts.map(p => [p.id, p]));
+    const skip = (store, id) => options.skipExisting && store.has(id);
+    const products = data.products.filter(p => !skip(existingById, p.id));
+    const fileIds = new Set(products.map(p => p.id));
+
+    // 取引の商品は、書き込み後に存在すること
+    data.stock_transactions.forEach(t => {
+        if (!fileIds.has(t.productId) && !existingById.has(t.productId)) {
+            throw new Error('取引の商品が見つかりません（' + t.productId + '）');
+        }
+    });
+
+    // 進行中の棚卸は全体で1件まで
+    const countIds = new Set(existingCounts.map(c => c.id));
+    const importedCounts = data.inventory_counts.filter(c => !skip(countIds, c.id));
+    // 進行中の棚卸の品目は、書き込み後に存在する商品を指すこと（完了すると調整の取引を書くため）
+    importedCounts.filter(c => c.status === 'in_progress').forEach(c => c.items.forEach(item => {
+        if (!fileIds.has(item.productId) && !existingById.has(item.productId)) {
+            throw new Error('進行中の棚卸の商品が見つかりません（' + item.productId + '）');
+        }
+    }));
+    const fileCountIds = new Set(importedCounts.map(c => c.id));
+    const inProgress = existingCounts.filter(c => c.status === 'in_progress' && !fileCountIds.has(c.id)).length
+        + importedCounts.filter(c => c.status === 'in_progress').length;
+    if (inProgress > 1) throw new Error('進行中の棚卸が2件以上になります。進行中の棚卸を完了または中止してから取り込んでください');
+
+    // 商品コードの重なりは振り直す（番号は最大値＋1 を1回だけ数えて、順に足す）
+    const keptActiveCodes = new Set(existingProducts
+        .filter(p => p.isActive !== false && !fileIds.has(p.id))
+        .map(p => p.productCode));
+    let next = maxProductCodeNumber(existingProducts.map(p => p.productCode).concat(products.map(p => p.productCode))) + 1;
+    const renumbered = [];
+    const toWrite = products.map(p => {
+        if (p.isActive === false || !keptActiveCodes.has(p.productCode)) return p;
+        if (next > 9999) throw new Error('商品コードの振り直しが上限（P-9999）を超えます');
+        const code = 'P-' + String(next++).padStart(4, '0');
+        renumbered.push({ from: p.productCode, to: code, productId: p.id });
+        return { ...p, productCode: code };
+    });
+    // 振り直した商品を指す棚卸の品目も、新しいコードで書く（商品 id で突き合わせる）
+    const newCodeById = new Map(renumbered.map(r => [r.productId, r.to]));
+    const counts = importedCounts.map(c => (c.items.some(i => newCodeById.has(i.productId))
+        ? { ...c, items: c.items.map(i => (newCodeById.has(i.productId) ? { ...i, productCode: newCodeById.get(i.productId) } : i)) }
+        : c));
+
+    const productStore = tx.objectStore('products');
+    toWrite.forEach(p => productStore.put(p));
+    const txStore = tx.objectStore('stock_transactions');
+    data.stock_transactions.forEach(t => (options.skipExisting ? txStore.add(t) : txStore.put(t)));
+    const countStore = tx.objectStore('inventory_counts');
+    counts.forEach(c => countStore.put(c.status === 'completed'
+        ? { ...c, varianceReport: window.TanaCalc.buildVarianceReport(c) }
+        : c));
+    const settingStore = tx.objectStore('app_settings');
+    Object.keys(data.settings).forEach(key => settingStore.put({ id: key, value: data.settings[key] }));
+    if (options.markInitialized) settingStore.put({ id: INITIALIZED_KEY, value: true });
+
+    return {
+        written: { products: toWrite.length, transactions: data.stock_transactions.length, counts: counts.length },
+        renumbered,
+    };
+}
+
+async function importData(event) {
+    const input = event.target;
+    const file = input.files[0];
+    if (!file) return;
     try {
-        const text = await file.text();
-        data = JSON.parse(text);
+        await runExclusive('import', () => importFromFile(file));
+    } finally {
+        input.value = '';
+    }
+}
+
+async function importFromFile(file) {
+    const TanaCalc = window.TanaCalc;
+    const sizeError = TanaCalc.checkImportFileSize(file.size);
+    if (sizeError) {
+        showToast('インポートエラー: ' + sizeError, 'error');
+        return;
+    }
+
+    let raw;
+    try {
+        raw = JSON.parse(await file.text());
     } catch (e) {
         showToast('JSONファイルの形式が不正です', 'error');
-        event.target.value = '';
         return;
     }
 
-    // バリデーション
-    const TanaCalc = window.TanaCalc;
-    if (TanaCalc && TanaCalc.validateImportData) {
-        const result = TanaCalc.validateImportData(data);
-        if (result && !result.valid) {
-            showToast('インポートエラー: ' + result.errors.join(', '), 'error');
-            event.target.value = '';
-            return;
-        }
+    const existingIds = (await dbGetAll('products')).map(p => p.id);
+    const result = TanaCalc.validateImportData(raw, { existingProductIds: existingIds });
+    if (!result.valid) {
+        showToast('インポートエラー: ' + result.errors.join(', '), 'error');
+        return;
     }
-
-    // カウント表示付き確認ダイアログ
-    const productCount = (data.products || []).length;
-    const txCount = (data.stock_transactions || []).length;
-    const countCount = (data.inventory_counts || []).length;
-    const settingsCount = data.settings
-        ? (Array.isArray(data.settings) ? data.settings.length : Object.keys(data.settings).length)
-        : 0;
 
     const msg = '以下のデータをインポートします:\n'
-        + '- 商品: ' + productCount + '件\n'
-        + '- 取引: ' + txCount + '件\n'
-        + '- 棚卸: ' + countCount + '件\n'
-        + '- 設定: ' + settingsCount + '件\n\n'
+        + '- 商品: ' + result.counts.products + '件\n'
+        + '- 取引: ' + result.counts.stock_transactions + '件\n'
+        + '- 棚卸: ' + result.counts.inventory_counts + '件\n'
+        + '- 設定: ' + result.counts.settings + '件\n\n'
         + '既存データとマージされます。続行しますか？';
-
-    const confirmed = await showConfirm(msg);
-    if (!confirmed) {
-        event.target.value = '';
-        return;
-    }
+    if (!await showConfirm(msg)) return;
 
     try {
-        // マージ（upsert）
-        for (const p of (data.products || [])) {
-            await dbUpdate('products', p);
-        }
-        for (const tx of (data.stock_transactions || [])) {
-            await dbUpdate('stock_transactions', tx);
-        }
-        for (const c of (data.inventory_counts || [])) {
-            await dbUpdate('inventory_counts', c);
-        }
-        // settings: オブジェクト形式（新）と配列形式（旧）の両方に対応
-        if (data.settings) {
-            if (Array.isArray(data.settings)) {
-                for (const s of data.settings) {
-                    await dbUpdate('app_settings', s);
-                }
-            } else {
-                for (const [key, value] of Object.entries(data.settings)) {
-                    await saveSetting(key, value);
-                }
-            }
-        }
-
-        showToast('インポートが完了しました', 'success');
-        switchTab(currentTab);
+        const { renumbered } = await writeImportTx(result.data);
+        const note = renumbered.length
+            ? '（商品コードの重複 ' + renumbered.length + ' 件を振り直しました: '
+                + renumbered.slice(0, 3).map(r => r.from + '→' + r.to).join('、') + (renumbered.length > 3 ? ' ほか' : '') + '）'
+            : '';
+        showToast('インポートが完了しました' + note, 'success');
     } catch (err) {
-        showToast('インポート中にエラーが発生しました: ' + err.message, 'error');
+        console.error('Import failed:', err);
+        const known = err && /^(取引の商品|進行中の棚卸|商品コードの振り直し)/.test(err.message);
+        showToast('インポートエラー: ' + (known ? err.message : '書き込みに失敗しました。データは変更していません'), 'error');
     }
-
-    event.target.value = '';
+    await initAppSettings();
+    switchTab(currentTab);
 }
 
 async function deleteAllData() {
-    // First confirmation
-    const confirmed1 = await showConfirm(
-        '全てのデータを削除しますか？\nこの操作は取り消せません。'
-    );
+    const confirmed1 = await showConfirm('全てのデータを削除しますか？\nこの操作は取り消せません。');
     if (!confirmed1) return;
 
-    // Require typing "削除" for safety
-    const overlay = document.getElementById('confirm-dialog');
-    const messageEl = document.getElementById('confirm-message');
-
-    // Use a prompt-like approach with a second confirmation
-    const confirmed2 = await new Promise((resolve) => {
-        if (!overlay || !messageEl) {
-            const input = window.prompt('確認のため「削除」と入力してください');
-            resolve(input === '削除');
-            return;
-        }
-
-        // Create input field in confirm dialog
-        messageEl.innerHTML = '確認のため「削除」と入力してください<br><input type="text" id="confirm-delete-input" class="form-input" placeholder="削除" />';
-        overlay.hidden = false;
-
-        const okBtn = document.getElementById('confirm-ok-btn');
-        const cancelBtn = document.getElementById('confirm-cancel-btn');
-
-        const handleOk = () => {
-            const input = document.getElementById('confirm-delete-input');
-            const value = input ? input.value.trim() : '';
-            cleanup();
-            overlay.hidden = true;
-            resolve(value === '削除');
-        };
-
-        const handleCancel = () => {
-            cleanup();
-            overlay.hidden = true;
-            resolve(false);
-        };
-
-        function cleanup() {
-            okBtn.removeEventListener('click', handleOk);
-            cancelBtn.removeEventListener('click', handleCancel);
-        }
-
-        okBtn.addEventListener('click', handleOk);
-        cancelBtn.addEventListener('click', handleCancel);
-    });
-
-    if (!confirmed2) {
+    // 確認のため「削除」と入力させる
+    const typed = await showConfirm('確認のため「削除」と入力してください', { withInput: true });
+    if (typed !== '削除') {
         showToast('削除がキャンセルされました', 'info');
         return;
     }
 
     try {
-        await dbClear('products');
-        await dbClear('stock_transactions');
-        await dbClear('inventory_counts');
-        await dbClear('app_settings');
-
+        // 全ストアを空にし、同じトランザクションで「初回起動を済ませた」印を書く（再読み込みでサンプルを戻さない）
+        await runWriteTx(['products', 'stock_transactions', 'inventory_counts', 'app_settings'], (tx) => {
+            ['products', 'stock_transactions', 'inventory_counts', 'app_settings'].forEach(s => tx.objectStore(s).clear());
+            tx.objectStore('app_settings').put({ id: INITIALIZED_KEY, value: true });
+        });
         activeCountId = null;
+        applyInventorySettings(null);
         showToast('全データを削除しました', 'success');
-
-        // Reload
         switchTab('dashboard');
     } catch (err) {
         console.error('Delete all failed:', err);
@@ -2481,41 +2649,48 @@ async function deleteAllData() {
     }
 }
 
+/** サンプルデータを読み、検証する。不正なら null */
+async function fetchSampleData() {
+    const response = await fetch('sample_data.json', { cache: 'no-store' });
+    if (!response.ok) return null;
+    const result = window.TanaCalc.validateImportData(await response.json(), { existingProductIds: [] });
+    if (!result.valid) {
+        console.error('Sample data is invalid:', result.errors);
+        return null;
+    }
+    return result.data;
+}
+
+/** サンプルの設定は、まだ無いキーだけ書く */
+async function onlyMissingSettings(settings) {
+    const out = {};
+    for (const key of Object.keys(settings)) {
+        if (await getSetting(key) === null) out[key] = settings[key];
+    }
+    return out;
+}
+
 async function loadSampleData() {
     try {
-        const response = await fetch('sample_data.json');
-        if (!response.ok) {
+        const data = await fetchSampleData();
+        if (!data) {
             showToast('サンプルデータの読み込みに失敗しました', 'error');
             return;
         }
-        const data = await response.json();
-
         const confirmed = await showConfirm(
             'サンプルデータをインポートします。既存データとマージされ、重複するIDは自動的にスキップされます。'
         );
         if (!confirmed) return;
 
-        var counts = { products: 0, transactions: 0, counts: 0 };
-        for (const p of (data.products || [])) {
-            const existing = await dbGet('products', p.id);
-            if (!existing) { await dbUpdate('products', p); counts.products++; }
-        }
-        for (const tx of (data.stock_transactions || [])) {
-            const existing = await dbGet('stock_transactions', tx.id);
-            if (!existing) { await dbUpdate('stock_transactions', tx); counts.transactions++; }
-        }
-        for (const c of (data.inventory_counts || [])) {
-            const existing = await dbGet('inventory_counts', c.id);
-            if (!existing) { await dbUpdate('inventory_counts', c); counts.counts++; }
-        }
-        if (data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings)) {
-            for (const [key, value] of Object.entries(data.settings)) {
-                const existing = await getSetting(key);
-                if (existing === null) await saveSetting(key, value);
-            }
-        }
-
-        showToast('インポート完了: 商品' + counts.products + '件、取引' + counts.transactions + '件、棚卸' + counts.counts + '件', 'success');
+        const existingTxIds = new Set((await dbGetAll('stock_transactions')).map(t => t.id));
+        const sample = {
+            ...data,
+            stock_transactions: data.stock_transactions.filter(t => !existingTxIds.has(t.id)),
+            settings: await onlyMissingSettings(data.settings),
+        };
+        const { written } = await writeImportTx(sample, { skipExisting: true });
+        showToast('インポート完了: 商品' + written.products + '件、取引' + written.transactions + '件、棚卸' + written.counts + '件', 'success');
+        await initAppSettings();
         switchTab(currentTab);
     } catch (err) {
         console.error('Sample data load failed:', err);
@@ -2523,38 +2698,13 @@ async function loadSampleData() {
     }
 }
 
+/** 初回起動のときだけサンプルを入れる。入れたら同じトランザクションで初回起動の印を書く */
 async function autoLoadSampleData() {
     try {
-        const response = await fetch('sample_data.json');
-        if (!response.ok) return;
-        const data = await response.json();
-
-        const TanaCalc = window.TanaCalc;
-        if (TanaCalc && TanaCalc.validateImportData) {
-            const result = TanaCalc.validateImportData(data);
-            if (result && !result.valid) return;
-        }
-
-        // 重複スキップで挿入
-        for (const p of (data.products || [])) {
-            const existing = await dbGet('products', p.id);
-            if (!existing) await dbUpdate('products', p);
-        }
-        for (const tx of (data.stock_transactions || [])) {
-            const existing = await dbGet('stock_transactions', tx.id);
-            if (!existing) await dbUpdate('stock_transactions', tx);
-        }
-        for (const c of (data.inventory_counts || [])) {
-            const existing = await dbGet('inventory_counts', c.id);
-            if (!existing) await dbUpdate('inventory_counts', c);
-        }
-        if (data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings)) {
-            for (const [key, value] of Object.entries(data.settings)) {
-                const existing = await getSetting(key);
-                if (existing === null) await saveSetting(key, value);
-            }
-        }
-
+        const data = await fetchSampleData();
+        if (!data) return;
+        await writeImportTx(data, { skipExisting: true, markInitialized: true });
+        await initAppSettings();
         switchTab('dashboard');
         showToast('サンプルデータを読み込みました。ご自身のデータで始める場合は、設定タブの「全データ削除」からリセットできます。', 'info');
     } catch (err) {
@@ -2744,6 +2894,42 @@ function displayVersion() {
 // 20. Initialization
 // =============================================================================
 
+/**
+ * 描いた一覧のクリックを1か所で拾う（HTML にインラインのイベント属性を書かない）
+ * - data-action: show-product / show-count-history / open-numpad / complete-count / cancel-count
+ * - data-product-id: ダッシュボード・レポート・履歴の行 → 商品詳細
+ */
+function initActionDelegation() {
+    document.addEventListener('click', (e) => {
+        const actionEl = e.target.closest('[data-action]');
+        if (actionEl) {
+            switch (actionEl.dataset.action) {
+                case 'show-product':
+                    if (actionEl.dataset.id) showProductDetail(actionEl.dataset.id);
+                    return;
+                case 'show-count-history':
+                    if (actionEl.dataset.countId) showCountHistoryDetail(actionEl.dataset.countId);
+                    return;
+                case 'open-numpad': {
+                    const index = Number(actionEl.dataset.index);
+                    if (Number.isInteger(index) && index >= 0) openNumpad(index);
+                    return;
+                }
+                case 'complete-count':
+                    completeCount();
+                    return;
+                case 'cancel-count':
+                    cancelCount();
+                    return;
+                default:
+                    break;
+            }
+        }
+        const item = e.target.closest('[data-product-id]');
+        if (item && item.dataset.productId) showProductDetail(item.dataset.productId);
+    });
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
     initToast();
 
@@ -2767,9 +2953,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         transactionTabEl.querySelectorAll('.sub-tab-nav button').forEach(btn => {
             btn.addEventListener('click', () => {
                 switchSubTab('transactions', btn.dataset.subtab);
-                if (btn.dataset.subtab === 'history') {
-                    loadTransactionHistory();
-                }
             });
         });
     }
@@ -2872,10 +3055,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         startCountBtn.addEventListener('click', startNewCount);
     }
 
-    const completeCountBtn = document.getElementById('complete-count-btn');
-    if (completeCountBtn) {
-        completeCountBtn.addEventListener('click', completeCount);
-    }
 
     // Settings listeners
     const saveBusinessBtn = document.getElementById('save-business-info-btn');
@@ -2913,14 +3092,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         sampleDataBtn.addEventListener('click', loadSampleData);
     }
 
-    // --- Clickable item delegation (dashboard & reports → product detail) ---
-    document.addEventListener('click', (e) => {
-        const item = e.target.closest('[data-product-id]');
-        if (!item) return;
-        const productId = item.dataset.productId;
-        if (!productId) return;
-        showProductDetail(productId);
-    });
+    initActionDelegation();
+
+    const detailEditBtn = document.getElementById('product-detail-edit-btn');
+    if (detailEditBtn) {
+        detailEditBtn.addEventListener('click', () => {
+            if (!detailProductId) return;
+            const id = detailProductId;
+            closeProductDetail();
+            openProductForm(id);
+        });
+    }
+    const detailDeleteBtn = document.getElementById('product-detail-delete-btn');
+    if (detailDeleteBtn) {
+        detailDeleteBtn.addEventListener('click', () => {
+            if (detailProductId) deleteProduct(detailProductId);
+        });
+    }
 
     // --- Summary card navigation ---
     const totalProductsCard = document.getElementById('dashboard-total-products');
@@ -2934,8 +3122,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (totalStockCard) {
         totalStockCard.closest('.summary-item').classList.add('clickable-item');
         totalStockCard.closest('.summary-item').addEventListener('click', () => {
+            currentSubTab['reports'] = 'report-stock';
             switchTab('reports');
-            switchSubTab('reports', 'report-stock');
         });
     }
 
@@ -2948,6 +3136,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (product) {
                     switchTab('transactions');
                     switchSubTab('transactions', 'receive');
+                    // 商品の選択肢を読み終えてから選ぶ（入出庫を初めて開いたときは、まだ選択肢が無い）
+                    await populateProductDropdowns();
                     const select = document.getElementById('receive-product');
                     if (select) {
                         select.value = product.id;
@@ -2969,6 +3159,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (product) {
                     switchTab('transactions');
                     switchSubTab('transactions', 'use');
+                    // 商品の選択肢を読み終えてから選ぶ（入出庫を初めて開いたときは、まだ選択肢が無い）
+                    await populateProductDropdowns();
                     const select = document.getElementById('use-product');
                     if (select) {
                         select.value = product.id;
@@ -3015,7 +3207,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // Numpad button listeners
+    // 確定ボタンも numpad-btn なので除く（確定は confirmNumpad だけが受け持つ）
     document.querySelectorAll('.numpad-btn').forEach(btn => {
+        if (btn.id === 'numpad-confirm-btn' || btn.dataset.numpad === 'confirm') return;
         btn.addEventListener('click', () => numpadInput(btn.dataset.numpad));
     });
 
@@ -3098,7 +3292,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (btn.id === 'scan-close-btn') return;
         btn.addEventListener('click', () => {
             const overlay = btn.closest('.overlay');
-            if (overlay) overlay.hidden = true;
+            if (!overlay) return;
+            if (overlay.id === 'confirm-dialog' && closeActiveDialog) closeActiveDialog();
+            else if (overlay.id === 'numpad-overlay') closeNumpad();
+            else overlay.hidden = true;
         });
     });
 
@@ -3106,6 +3303,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.querySelectorAll('.overlay').forEach(overlay => {
         overlay.addEventListener('click', (e) => {
             if (e.target === overlay) {
+                // 確認ダイアログは「キャンセル」として閉じる（待っている処理を終わらせる）
+                if (overlay.id === 'confirm-dialog' && closeActiveDialog) {
+                    closeActiveDialog();
+                    return;
+                }
+                if (overlay.id === 'numpad-overlay') {
+                    closeNumpad();
+                    return;
+                }
                 overlay.hidden = true;
                 // Clean up scanner if it was the scan overlay
                 if (overlay.id === 'scan-overlay') {
@@ -3135,10 +3341,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Check notifications
     checkNotification();
 
-    // 初回判定: productsストアが空ならサンプルデータを自動ロード
-    const products = await dbGetAll('products');
-    if (products.length === 0) {
-        await autoLoadSampleData();
+    // 初回起動のときだけサンプルデータを入れる（全削除の後は「初回起動を済ませた」印があるので入れない）
+    try {
+        if (await getSetting(INITIALIZED_KEY) !== true) {
+            const products = await dbGetAll('products');
+            if (products.length === 0) {
+                await autoLoadSampleData();
+            } else {
+                await saveSetting(INITIALIZED_KEY, true);
+            }
+        }
+    } catch (err) {
+        console.error('Initial data check failed:', err);
     }
 
     // Signal that the app is fully initialized

@@ -173,7 +173,7 @@
 
       <!-- Receive sub-tab -->
       <div id="subtab-receive" class="subtab-content active">
-        <form class="transaction-form" aria-label="入庫フォーム">
+        <form id="receive-form" class="transaction-form" aria-label="入庫フォーム">
           <button type="button" class="scan-btn" id="receive-scan-btn">バーコードスキャン</button>
 
           <div class="form-group">
@@ -219,7 +219,7 @@
 
       <!-- Use sub-tab -->
       <div id="subtab-use" class="subtab-content" hidden>
-        <form class="transaction-form" aria-label="使用フォーム">
+        <form id="use-form" class="transaction-form" aria-label="使用フォーム">
           <button type="button" class="scan-btn" id="use-scan-btn">バーコードスキャン</button>
 
           <div class="form-group">
@@ -250,7 +250,7 @@
 
       <!-- Sell sub-tab -->
       <div id="subtab-sell" class="subtab-content" hidden>
-        <form class="transaction-form" aria-label="販売フォーム">
+        <form id="sell-form" class="transaction-form" aria-label="販売フォーム">
           <button type="button" class="scan-btn" id="sell-scan-btn">バーコードスキャン</button>
 
           <div class="form-group">
@@ -336,7 +336,6 @@
         <div id="count-item-list" class="count-item-list">
           <p class="empty-state">棚卸対象の商品がありません</p>
         </div>
-        <button type="button" id="complete-count-btn" class="primary-btn">棚卸を完了</button>
       </section>
 
       <section class="card">
@@ -481,7 +480,7 @@
         </div>
         <div class="form-group">
           <label for="default-expiry-alert-days">使用期限アラート日数（デフォルト）</label>
-          <input type="number" id="default-expiry-alert-days" min="1" value="30">
+          <input type="number" id="default-expiry-alert-days" min="0" max="3650" value="30">
         </div>
         <div class="form-group checkbox-group">
           <label>
@@ -623,7 +622,7 @@
 
         <div class="form-group" id="expiry-alert-days-group" hidden>
           <label for="product-expiry-alert-days">期限アラート日数</label>
-          <input type="number" id="product-expiry-alert-days" min="1" value="30">
+          <input type="number" id="product-expiry-alert-days" min="0" max="3650" value="30">
         </div>
 
         <div class="form-group">

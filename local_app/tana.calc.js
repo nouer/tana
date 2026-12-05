@@ -4,12 +4,136 @@
  */
 
 // ============================================================
+// 0. Constants / Date helpers
+// ============================================================
+
+/** 取引種別。保存する数量は符号付き（入庫は正、使用・販売・廃棄は負、調整は増減どちらも） */
+var TRANSACTION_TYPES = ['receive', 'use', 'sell', 'adjust', 'dispose'];
+var OUTGOING_TYPES = ['use', 'sell', 'dispose'];
+/** 入出庫フォームで選べる種別（設定の「既定の取引種別」もこの中だけ） */
+var FORM_TRANSACTION_TYPES = ['receive', 'use', 'sell'];
+/** 1回の取引の数量の上限（棚卸の実数・最小在庫数も同じ） */
+var MAX_QUANTITY = 999999;
+/** 金額（単価・価格）の上限（円） */
+var MAX_AMOUNT = 999999999;
+var MAX_EXPIRY_ALERT_DAYS = 3650;
+var DEFAULT_EXPIRY_ALERT_DAYS = 30;
+
+var DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPlainObject(v) {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/**
+ * "YYYY-MM-DD" を実在する日付として解釈し、地方時の0時の Date を返す
+ * （new Date('YYYY-MM-DD') は UTC と解釈され、西側のタイムゾーンで前日になるため使わない）
+ * @param {*} str
+ * @returns {Date|null}
+ */
+function parseDateOnly(str) {
+    if (typeof str !== 'string') return null;
+    var m = DATE_ONLY_RE.exec(str);
+    if (!m) return null;
+    var y = Number(m[1]);
+    var mo = Number(m[2]);
+    var d = Number(m[3]);
+    var date = new Date(y, mo - 1, d);
+    date.setFullYear(y);
+    if (date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d) return null;
+    return date;
+}
+
+/** "YYYY-MM-DD" 形式で実在する日付か */
+function isValidDateString(str) {
+    return parseDateOnly(str) !== null;
+}
+
+/** 地方時の年月日を "YYYY-MM-DD" にする（toISOString は UTC なので使わない） */
+function formatLocalDate(date) {
+    var d = date instanceof Date ? date : new Date();
+    var month = String(d.getMonth() + 1);
+    var day = String(d.getDate());
+    if (month.length < 2) month = '0' + month;
+    if (day.length < 2) day = '0' + day;
+    var year = String(d.getFullYear());
+    while (year.length < 4) year = '0' + year;
+    return year + '-' + month + '-' + day;
+}
+
+/**
+ * 日付を「1970-01-01 からの日数」にする。Date は地方時の年月日、文字列は "YYYY-MM-DD"（"YYYY/MM/DD" も可）。
+ * 年月日だけを UTC で数えるので、タイムゾーンや夏時間で日数がずれない
+ * @param {Date|string} value
+ * @returns {number|null}
+ */
+function toDayNumber(value) {
+    var y, m, d;
+    if (value instanceof Date) {
+        if (isNaN(value.getTime())) return null;
+        y = value.getFullYear(); m = value.getMonth(); d = value.getDate();
+    } else if (typeof value === 'string') {
+        var parsed = parseDateOnly(value.replace(/\//g, '-'));
+        if (!parsed) return null;
+        y = parsed.getFullYear(); m = parsed.getMonth(); d = parsed.getDate();
+    } else {
+        return null;
+    }
+    var t = new Date(0);
+    t.setUTCFullYear(y, m, d);
+    t.setUTCHours(0, 0, 0, 0);
+    return Math.round(t.getTime() / 86400000);
+}
+
+/**
+ * 期限までの日数（期限日 − 基準日）。当日は 0、過ぎたら負
+ * @param {string} expiryDate - YYYY-MM-DD
+ * @param {Date|string} [refDate] - 省略時は今日
+ * @returns {number|null} 期限が無い・実在しない日付なら null
+ */
+function daysUntilExpiry(expiryDate, refDate) {
+    var e = toDayNumber(expiryDate);
+    var r = toDayNumber(refDate === undefined ? new Date() : refDate);
+    if (e === null || r === null) return null;
+    return e - r;
+}
+
+/**
+ * ロットのアラート日数を決める。商品の値（0 も有効）→ 全体設定 → 30
+ * @param {object} product
+ * @param {*} defaultDays - 在庫設定の expiryWarningDays
+ * @returns {number}
+ */
+function resolveExpiryAlertDays(product, defaultDays) {
+    var own = product ? product.expiryAlertDays : undefined;
+    if (isAlertDays(own)) return Number(own);
+    if (isAlertDays(defaultDays)) return Number(defaultDays);
+    return DEFAULT_EXPIRY_ALERT_DAYS;
+}
+
+function isAlertDays(v) {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return false;
+    var n = Number(v);
+    return Number.isInteger(n) && n >= 0 && n <= MAX_EXPIRY_ALERT_DAYS;
+}
+
+// ============================================================
 // 1. Stock Calculation
 // ============================================================
 
+/** 取引の数量（数でなければ 0。文字列を連結しない） */
+function quantityOf(tx) {
+    if (!tx || TRANSACTION_TYPES.indexOf(tx.transactionType) === -1) return 0;
+    var q = tx.quantity;
+    return (typeof q === 'number' && Number.isFinite(q)) ? q : 0;
+}
+
 /**
- * Sum of quantity from transactions.
- * receive: +, use: -, sell: -, adjust: signed, dispose: -
+ * 在庫数 = 符号付きの数量の合計（保存形式: 入庫 +、使用・販売・廃棄 −、調整 ±）
  * @param {Array} transactions
  * @returns {number}
  */
@@ -18,66 +142,139 @@ function calculateCurrentStock(transactions) {
         return 0;
     }
     return transactions.reduce(function (sum, tx) {
-        var qty = Number(tx.quantity) || 0;
-        switch (tx.transactionType) {
-            case 'receive':
-                return sum + qty;
-            case 'use':
-            case 'sell':
-            case 'dispose':
-                return sum - qty;
-            case 'adjust':
-                return sum + qty;
-            default:
-                return sum;
-        }
+        return sum + quantityOf(tx);
     }, 0);
 }
 
 /**
- * Group by lotNumber, return [{lotNumber, expiryDate, quantity}]
+ * 商品ごとの在庫数 { productId: stock }（プロトタイプを持たない辞書）
  * @param {Array} transactions
- * @returns {Array}
+ * @returns {object}
  */
-function calculateStockByLot(transactions) {
-    if (!Array.isArray(transactions) || transactions.length === 0) {
-        return [];
-    }
-    var lots = {};
+function buildStockMap(transactions) {
+    var map = Object.create(null);
+    if (!Array.isArray(transactions)) return map;
     transactions.forEach(function (tx) {
-        var lot = tx.lotNumber || '';
-        if (!lots[lot]) {
-            lots[lot] = { lotNumber: lot, expiryDate: tx.expiryDate || null, quantity: 0 };
-        }
-        var qty = Number(tx.quantity) || 0;
-        switch (tx.transactionType) {
-            case 'receive':
-                lots[lot].quantity += qty;
-                if (tx.expiryDate) {
-                    lots[lot].expiryDate = tx.expiryDate;
-                }
-                break;
-            case 'use':
-            case 'sell':
-            case 'dispose':
-                lots[lot].quantity -= qty;
-                break;
-            case 'adjust':
-                lots[lot].quantity += qty;
-                break;
-            default:
-                break;
-        }
+        if (!tx || typeof tx.productId !== 'string') return;
+        map[tx.productId] = (map[tx.productId] || 0) + quantityOf(tx);
     });
-    return Object.keys(lots).map(function (key) {
-        return lots[key];
-    }).filter(function (lot) {
-        return lot.quantity !== 0;
+    return map;
+}
+
+function compareTransactionOrder(a, b) {
+    var ad = String(a.tx.date || '');
+    var bd = String(b.tx.date || '');
+    if (ad !== bd) return ad < bd ? -1 : 1;
+    var ac = String(a.tx.createdAt || '');
+    var bc = String(b.tx.createdAt || '');
+    if (ac !== bc) return ac < bc ? -1 : 1;
+    return a.index - b.index;
+}
+
+/** FEFO の並び: 期限の近い順、期限なしは最後、同じなら先に入ったロット */
+function compareLotFefo(a, b) {
+    if (a.expiryDate !== b.expiryDate) {
+        if (a.expiryDate === '') return 1;
+        if (b.expiryDate === '') return -1;
+        return a.expiryDate < b.expiryDate ? -1 : 1;
+    }
+    return a.seq - b.seq;
+}
+
+function takeFromLots(lots, need) {
+    for (var i = 0; i < lots.length && need > 0; i++) {
+        var take = Math.min(lots[i].quantity, need);
+        lots[i].quantity -= take;
+        need -= take;
+    }
+    return need;
+}
+
+/**
+ * 1商品の取引からロットごとの残量を求める（FEFO: 期限の近い順の割り当て）
+ * - 取引を日付→登録日時→並び順で処理する
+ * - 入庫はロット（ロット番号＋期限）に足す。増の調整はロット不明（期限なし）に足す
+ * - 使用・販売・廃棄・減の調整は、ロット番号の指定があればそのロットから、残りは期限の近いロットから減らす
+ * - 在庫が足りない分は「不足」として持ち、次の入庫・増の調整で先に埋める（ロットの合計＝max(0, 在庫)）
+ * @param {Array} transactions
+ * @returns {Array} [{lotNumber, expiryDate, quantity}] 残量が正のロットだけ（最初に入った順）
+ */
+function calculateLotBalances(transactions) {
+    if (!Array.isArray(transactions) || transactions.length === 0) return [];
+    var lots = [];
+    var byKey = new Map();
+    var deficit = 0;
+    var ordered = [];
+    transactions.forEach(function (tx, index) {
+        if (tx && quantityOf(tx) !== 0) ordered.push({ tx: tx, index: index });
+    });
+    ordered.sort(compareTransactionOrder);
+    ordered.forEach(function (entry) {
+        var tx = entry.tx;
+        var q = quantityOf(tx);
+        if (q > 0) {
+            var fill = Math.min(deficit, q);
+            deficit -= fill;
+            q -= fill;
+            if (q === 0) return;
+            var isAdjust = tx.transactionType === 'adjust';
+            var lotNumber = (!isAdjust && typeof tx.lotNumber === 'string') ? tx.lotNumber : '';
+            var expiryDate = (!isAdjust && isValidDateString(tx.expiryDate)) ? tx.expiryDate : '';
+            var key = lotNumber + '\u0000' + expiryDate;
+            var lot = byKey.get(key);
+            if (!lot) {
+                lot = { lotNumber: lotNumber, expiryDate: expiryDate, quantity: 0, seq: lots.length };
+                byKey.set(key, lot);
+                lots.push(lot);
+            }
+            lot.quantity += q;
+            return;
+        }
+        var need = -q;
+        var available = lots.filter(function (l) { return l.quantity > 0; }).sort(compareLotFefo);
+        if (typeof tx.lotNumber === 'string' && tx.lotNumber !== '') {
+            var named = available.filter(function (l) { return l.lotNumber === tx.lotNumber; });
+            need = takeFromLots(named, need);
+        }
+        need = takeFromLots(available, need);
+        deficit += need;
+    });
+    return lots.filter(function (lot) { return lot.quantity > 0; }).map(function (lot) {
+        return { lotNumber: lot.lotNumber, expiryDate: lot.expiryDate, quantity: lot.quantity };
     });
 }
 
 /**
- * Calculate total value based on remaining stock and unit costs.
+ * ロット別の残量（FEFO で割り当てた後）。calculateLotBalances と同じ
+ * @param {Array} transactions
+ * @returns {Array}
+ */
+function calculateStockByLot(transactions) {
+    return calculateLotBalances(transactions);
+}
+
+/**
+ * 商品ごとのロット残量 { productId: [{lotNumber, expiryDate, quantity}] }
+ * @param {Array} transactions
+ * @returns {object}
+ */
+function buildLotBalanceMap(transactions) {
+    var grouped = Object.create(null);
+    if (Array.isArray(transactions)) {
+        transactions.forEach(function (tx) {
+            if (!tx || typeof tx.productId !== 'string') return;
+            (grouped[tx.productId] = grouped[tx.productId] || []).push(tx);
+        });
+    }
+    var map = Object.create(null);
+    Object.keys(grouped).forEach(function (pid) {
+        map[pid] = calculateLotBalances(grouped[pid]);
+    });
+    return map;
+}
+
+/**
+ * 在庫金額 = 在庫数 × 入庫の加重平均単価（在庫0以下なら 0）
  * @param {Array} transactions
  * @returns {number}
  */
@@ -89,15 +286,16 @@ function calculateStockValue(transactions) {
     if (totalQty <= 0) {
         return 0;
     }
-    // Weighted average cost from receive transactions
     var totalCost = 0;
     var totalReceived = 0;
     transactions.forEach(function (tx) {
-        if (tx.transactionType === 'receive') {
-            var qty = Number(tx.quantity) || 0;
-            var unitCost = Number(tx.unitCost) || 0;
-            totalCost += qty * unitCost;
-            totalReceived += qty;
+        if (tx && tx.transactionType === 'receive') {
+            var qty = quantityOf(tx);
+            var unitCost = (typeof tx.unitCost === 'number' && Number.isFinite(tx.unitCost)) ? tx.unitCost : 0;
+            if (qty > 0) {
+                totalCost += qty * unitCost;
+                totalReceived += qty;
+            }
         }
     });
     if (totalReceived === 0) {
@@ -112,34 +310,26 @@ function calculateStockValue(transactions) {
 // ============================================================
 
 /**
- * Returns "ok" | "warning" | "expired"
- * @param {string|null} expiryDate - YYYY-MM-DD format
+ * 期限の状態 "ok" | "warning" | "expired"
+ * - expired: 期限日 < 基準日（当日は期限切れではない）
+ * - warning: 基準日 <= 期限日 <= 基準日 + アラート日数
+ * 年月日だけを比べる（タイムゾーンで1日ずれない）
+ * @param {string|null} expiryDate - YYYY-MM-DD
  * @param {number} alertDays
- * @param {Date|string} refDate - reference date
+ * @param {Date|string} refDate - 基準日（省略時は今日）
  * @returns {string}
  */
 function getExpiryStatus(expiryDate, alertDays, refDate) {
-    if (!expiryDate || expiryDate === '') {
+    var days = daysUntilExpiry(expiryDate, refDate);
+    if (days === null) {
         return 'ok';
     }
-    var expiry = new Date(expiryDate);
-    if (isNaN(expiry.getTime())) {
-        return 'ok';
-    }
-    var ref = refDate instanceof Date ? new Date(refDate.getTime()) : new Date(refDate);
-    if (isNaN(ref.getTime())) {
-        return 'ok';
-    }
-    // Reset times to midnight for date-only comparison
-    expiry.setHours(0, 0, 0, 0);
-    ref.setHours(0, 0, 0, 0);
-
-    if (expiry < ref) {
+    if (days < 0) {
         return 'expired';
     }
-    var warningDate = new Date(ref.getTime());
-    warningDate.setDate(warningDate.getDate() + (Number(alertDays) || 0));
-    if (expiry <= warningDate) {
+    var n = Number(alertDays);
+    var limit = Number.isFinite(n) && n > 0 ? n : 0;
+    if (days <= limit) {
         return 'warning';
     }
     return 'ok';
@@ -308,35 +498,40 @@ function getLowStockAlerts(products, stockMap) {
 }
 
 /**
- * Returns items from stockByLotMap that are warning or expired.
+ * 期限が近い・切れたロットの一覧（残量が正のロットだけを渡すこと。buildLotBalanceMap の結果）
  * @param {object} stockByLotMap - { productId: [{lotNumber, expiryDate, quantity}] }
  * @param {Array} products - [{id, expiryAlertDays, ...}]
+ * @param {Date|string} [refDate] - 基準日（省略時は今日）
+ * @param {number} [defaultAlertDays] - 在庫設定の expiryWarningDays
  * @returns {Array}
  */
-function getExpiryAlerts(stockByLotMap, products) {
+function getExpiryAlerts(stockByLotMap, products, refDate, defaultAlertDays) {
     if (!stockByLotMap || !Array.isArray(products)) {
         return [];
     }
-    var now = new Date();
+    var ref = refDate === undefined ? new Date() : refDate;
     var result = [];
     products.forEach(function (product) {
+        if (!product || typeof product.id !== 'string' || !hasOwn(stockByLotMap, product.id)) return;
         var lots = stockByLotMap[product.id];
         if (!Array.isArray(lots)) return;
-        var alertDays = Number(product.expiryAlertDays) || 0;
+        var alertDays = resolveExpiryAlertDays(product, defaultAlertDays);
         lots.forEach(function (lot) {
-            var status = getExpiryStatus(lot.expiryDate, alertDays, now);
+            if (!(Number(lot.quantity) > 0)) return;
+            var status = getExpiryStatus(lot.expiryDate, alertDays, ref);
             if (status === 'warning' || status === 'expired') {
                 result.push({
                     lotNumber: lot.lotNumber,
                     expiryDate: lot.expiryDate,
                     quantity: lot.quantity,
                     status: status,
+                    daysUntil: daysUntilExpiry(lot.expiryDate, ref),
                     productId: product.id
                 });
             }
         });
     });
-    return result;
+    return result.sort(function (x, y) { return x.daysUntil - y.daysUntil; });
 }
 
 // ============================================================
@@ -390,6 +585,20 @@ function validateJanCode(code) {
     return { valid: false };
 }
 
+function isBlank(v) {
+    return v === null || v === undefined || v === '';
+}
+
+function isIntInRange(v, min, max) {
+    var n = Number(v);
+    return typeof v !== 'boolean' && Number.isInteger(n) && n >= min && n <= max;
+}
+
+function isNumInRange(v, min, max) {
+    var n = Number(v);
+    return typeof v !== 'boolean' && Number.isFinite(n) && n >= min && n <= max;
+}
+
 /**
  * Validate product data.
  * @param {object} product
@@ -406,6 +615,9 @@ function validateProduct(product) {
     } else if (product.name.length > 100) {
         errors.push('商品名は100文字以内で入力してください');
     }
+    if (!isBlank(product.productCode) && String(product.productCode).length > 50) {
+        errors.push('商品コードは50文字以内で入力してください');
+    }
     // category: required, "consumable" or "retail"
     if (product.category !== 'consumable' && product.category !== 'retail') {
         errors.push('カテゴリは「consumable」または「retail」を指定してください');
@@ -419,36 +631,37 @@ function validateProduct(product) {
     }
     // nameKana: optional, hiragana + alphanumeric + symbols if present
     if (product.nameKana !== null && product.nameKana !== undefined && product.nameKana !== '') {
-        if (!/^[\u3040-\u309F\u30FC\s0-9a-zA-Z\u30FB\-]+$/.test(product.nameKana)) {
+        if (!/^[぀-ゟー\s0-9a-zA-Z・\-]+$/.test(product.nameKana)) {
             errors.push('ふりがなに使用できない文字が含まれています');
         }
     }
     // Numeric validations
-    if (product.defaultPrice !== null && product.defaultPrice !== undefined && product.defaultPrice !== '') {
-        if (Number(product.defaultPrice) < 0 || isNaN(Number(product.defaultPrice))) {
-            errors.push('販売価格は0以上の数値を入力してください');
-        }
+    if (!isBlank(product.defaultPrice) && !isNumInRange(product.defaultPrice, 0, MAX_AMOUNT)) {
+        errors.push('販売価格は0以上の数値を入力してください');
     }
-    if (product.costPrice !== null && product.costPrice !== undefined && product.costPrice !== '') {
-        if (Number(product.costPrice) < 0 || isNaN(Number(product.costPrice))) {
-            errors.push('原価は0以上の数値を入力してください');
-        }
+    if (!isBlank(product.costPrice) && !isNumInRange(product.costPrice, 0, MAX_AMOUNT)) {
+        errors.push('原価は0以上の数値を入力してください');
     }
-    if (product.minStock !== null && product.minStock !== undefined && product.minStock !== '') {
-        if (Number(product.minStock) < 0 || isNaN(Number(product.minStock))) {
-            errors.push('最小在庫数は0以上の数値を入力してください');
-        }
+    if (!isBlank(product.minStock) && !isIntInRange(product.minStock, 0, MAX_QUANTITY)) {
+        errors.push('最小在庫数は0以上の数値を入力してください');
     }
-    if (product.expiryAlertDays !== null && product.expiryAlertDays !== undefined && product.expiryAlertDays !== '') {
-        if (Number(product.expiryAlertDays) < 0 || isNaN(Number(product.expiryAlertDays))) {
-            errors.push('期限アラート日数は0以上の数値を入力してください');
-        }
+    if (!isBlank(product.expiryAlertDays) && !isIntInRange(product.expiryAlertDays, 0, MAX_EXPIRY_ALERT_DAYS)) {
+        errors.push('期限アラート日数は0以上の数値を入力してください');
     }
     return { valid: errors.length === 0, errors: errors };
 }
 
 /**
- * Validate transaction data.
+ * 取引の数量の符号が種別に合うか（入庫は正、使用・販売・廃棄は負、調整は0以外）
+ */
+function quantitySignMatches(type, q) {
+    if (type === 'receive') return q > 0;
+    if (OUTGOING_TYPES.indexOf(type) !== -1) return q < 0;
+    return q !== 0;
+}
+
+/**
+ * Validate transaction data（保存形式: 数量は符号付きの整数）
  * @param {object} transaction
  * @returns {object} {valid: bool, errors: string[]}
  */
@@ -458,25 +671,42 @@ function validateTransaction(transaction) {
         return { valid: false, errors: ['取引データが空です'] };
     }
     // productId: required
-    if (!transaction.productId) {
+    if (!transaction.productId || typeof transaction.productId !== 'string') {
         errors.push('商品IDは必須です');
     }
     // transactionType: required, must be one of the valid types
-    var validTypes = ['receive', 'use', 'sell', 'adjust', 'dispose'];
-    if (!transaction.transactionType || validTypes.indexOf(transaction.transactionType) === -1) {
+    var typeOk = TRANSACTION_TYPES.indexOf(transaction.transactionType) !== -1;
+    if (!typeOk) {
         errors.push('取引種別が不正です（receive, use, sell, adjust, dispose）');
     }
-    // quantity: required, != 0
-    if (transaction.quantity === null || transaction.quantity === undefined) {
+    // quantity: required, safe integer, != 0, |q| <= MAX_QUANTITY, 種別ごとの符号
+    var q = transaction.quantity;
+    if (q === null || q === undefined) {
         errors.push('数量は必須です');
-    } else if (Number(transaction.quantity) === 0 || isNaN(Number(transaction.quantity))) {
+    } else if (typeof q !== 'number' || !Number.isFinite(q) || q === 0) {
         errors.push('数量は0以外の数値を入力してください');
+    } else if (!Number.isSafeInteger(q) || Math.abs(q) > MAX_QUANTITY) {
+        errors.push('数量は' + MAX_QUANTITY + '以下の整数で入力してください');
+    } else if (typeOk && !quantitySignMatches(transaction.transactionType, q)) {
+        errors.push('数量の符号が取引種別に合いません');
     }
-    // date: required, YYYY-MM-DD
+    // date: required, YYYY-MM-DD（実在する日付）
     if (!transaction.date) {
         errors.push('日付は必須です');
-    } else if (!/^\d{4}-\d{2}-\d{2}$/.test(transaction.date)) {
+    } else if (typeof transaction.date !== 'string' || !DATE_ONLY_RE.test(transaction.date)) {
         errors.push('日付はYYYY-MM-DD形式で入力してください');
+    } else if (!isValidDateString(transaction.date)) {
+        errors.push('日付が存在しません');
+    }
+    if (!isBlank(transaction.expiryDate) && !isValidDateString(transaction.expiryDate)) {
+        errors.push('使用期限は実在する日付をYYYY-MM-DD形式で入力してください');
+    }
+    if (!isBlank(transaction.lotNumber) && String(transaction.lotNumber).length > 50) {
+        errors.push('ロット番号は50文字以内で入力してください');
+    }
+    if (!isBlank(transaction.unitCost) &&
+        (typeof transaction.unitCost !== 'number' || !isNumInRange(transaction.unitCost, 0, MAX_AMOUNT))) {
+        errors.push('単価は0以上の数値を入力してください');
     }
     // notes: optional, max 1000 chars
     if (transaction.notes !== null && transaction.notes !== undefined && transaction.notes !== '') {
@@ -487,40 +717,397 @@ function validateTransaction(transaction) {
     return { valid: errors.length === 0, errors: errors };
 }
 
+// ------------------------------------------------------------
+// 画面の入力の変換
+// ------------------------------------------------------------
+
 /**
- * Validate import data structure.
- * @param {object} data
- * @returns {object} {valid: bool, errors: string[]}
+ * 数量の入力を整数にする（1.9・1e3・巨大な数を丸めずに拒否する）
+ * @param {*} str
+ * @param {object} [opts] - {allowZero: boolean}
+ * @returns {{value: number}|{error: string}}
  */
-function validateImportData(data) {
+function parseQuantityInput(str, opts) {
+    var allowZero = !!(opts && opts.allowZero);
+    var t = String(str === null || str === undefined ? '' : str).trim();
+    if (!/^\d+$/.test(t)) return { error: '数量は' + (allowZero ? '0' : '1') + '以上の整数で入力してください' };
+    var n = Number(t);
+    if (!Number.isSafeInteger(n) || n > MAX_QUANTITY) return { error: '数量は' + MAX_QUANTITY + '以下で入力してください' };
+    if (n === 0 && !allowZero) return { error: '数量は1以上の整数で入力してください' };
+    return { value: n };
+}
+
+/**
+ * 金額（単価）の入力。空なら null、0以上の整数（円）
+ * @param {*} str
+ * @returns {{value: number|null}|{error: string}}
+ */
+function parseAmountInput(str) {
+    var t = String(str === null || str === undefined ? '' : str).trim();
+    if (t === '') return { value: null };
+    if (!/^\d+$/.test(t)) return { error: '単価は0以上の整数（円）で入力してください' };
+    var n = Number(t);
+    if (!Number.isSafeInteger(n) || n > MAX_AMOUNT) return { error: '単価は' + MAX_AMOUNT + '円以下で入力してください' };
+    return { value: n };
+}
+
+var PHOTO_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
+/** 写真の文字数の上限（data URL。アプリが作る写真は 400px 幅の JPEG で数十KB） */
+var MAX_PHOTO_LENGTH = 2 * 1024 * 1024;
+
+/**
+ * 写真として表示してよい値か（data:image の png/jpeg/webp/gif だけ。外部 URL・SVG・属性を抜ける文字列は不可）
+ * @param {*} photo
+ * @returns {boolean}
+ */
+function isSafePhotoDataUrl(photo) {
+    return typeof photo === 'string' && photo.length <= MAX_PHOTO_LENGTH && PHOTO_DATA_URL_RE.test(photo);
+}
+
+/**
+ * 在庫設定を画面で使える値だけに直す（壊れた値で画面を壊さない）
+ * @param {*} raw
+ * @returns {{lowStockThreshold: number, expiryWarningDays: number, scanSoundEnabled: boolean, defaultTransactionType: string}}
+ */
+function normalizeInventorySettings(raw) {
+    var s = isPlainObject(raw) ? raw : {};
+    return {
+        lowStockThreshold: isIntInRange(s.lowStockThreshold, 0, MAX_QUANTITY) ? Number(s.lowStockThreshold) : 0,
+        expiryWarningDays: isAlertDays(s.expiryWarningDays) ? Number(s.expiryWarningDays) : DEFAULT_EXPIRY_ALERT_DAYS,
+        scanSoundEnabled: s.scanSoundEnabled !== false,
+        defaultTransactionType: FORM_TRANSACTION_TYPES.indexOf(s.defaultTransactionType) !== -1 ? s.defaultTransactionType : 'receive'
+    };
+}
+
+// ------------------------------------------------------------
+// インポートの検証（全件・全項目）
+// ------------------------------------------------------------
+
+var IMPORT_MAX_FILE_BYTES = 50 * 1024 * 1024;
+var IMPORT_MAX_ERRORS = 5;
+var IMPORT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+var IMPORT_MAX_COUNTS = { products: 10000, stock_transactions: 200000, inventory_counts: 1000 };
+var MAX_COUNT_ITEMS = 10000;
+var DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?$/;
+
+/**
+ * ファイルの大きさを検証する（file.text() の前に呼ぶ）
+ * @param {number} size - バイト数
+ * @returns {string|null}
+ */
+function checkImportFileSize(size) {
+    if (typeof size !== 'number' || !(size <= IMPORT_MAX_FILE_BYTES)) {
+        return 'ファイルが大きすぎます（上限 ' + (IMPORT_MAX_FILE_BYTES / 1024 / 1024) + 'MB）';
+    }
+    return null;
+}
+
+var F = {
+    id: function (required) { return { kind: 'id', required: required !== false }; },
+    str: function (max, required) { return { kind: 'str', max: max, required: !!required }; },
+    date: function (required) { return { kind: 'date', required: !!required }; },
+    datetime: function () { return { kind: 'datetime' }; },
+    int: function (min, max, required) { return { kind: 'int', min: min, max: max, required: !!required }; },
+    num: function (min, max) { return { kind: 'num', min: min, max: max }; },
+    bool: function () { return { kind: 'bool' }; },
+    oneOf: function (values, required) { return { kind: 'enum', values: values, required: !!required }; },
+    custom: function (check) { return { kind: 'custom', check: check }; }
+};
+
+function checkImportValue(value, spec) {
+    if (spec.kind === 'custom') return spec.check(value);
+    if (value === undefined || value === null || (value === '' && spec.kind !== 'str')) {
+        if (spec.required) return { error: '必須です' };
+        return { value: value };
+    }
+    switch (spec.kind) {
+        case 'id':
+            return (typeof value === 'string' && IMPORT_ID_RE.test(value)) ? { value: value }
+                : { error: '半角英数字・ハイフン・下線の1〜64文字ではありません' };
+        case 'str':
+            if (typeof value !== 'string') return { error: '文字列ではありません' };
+            if (spec.required && value.trim() === '') return { error: '必須です' };
+            if (value.length > spec.max) return { error: spec.max + '文字を超えています' };
+            return { value: value };
+        case 'date':
+            return isValidDateString(value) ? { value: value } : { error: 'YYYY-MM-DD 形式の実在する日付ではありません' };
+        case 'datetime':
+            return (typeof value === 'string' && DATETIME_RE.test(value) && !isNaN(Date.parse(value))) ? { value: value }
+                : { error: '日時の形式が不正です' };
+        case 'int':
+            return (typeof value === 'number' && Number.isSafeInteger(value) && value >= spec.min && value <= spec.max)
+                ? { value: value } : { error: spec.min + '〜' + spec.max + 'の整数ではありません' };
+        case 'num':
+            return (typeof value === 'number' && Number.isFinite(value) && value >= spec.min && value <= spec.max)
+                ? { value: value } : { error: spec.min + '〜' + spec.max + 'の数ではありません' };
+        case 'bool':
+            return typeof value === 'boolean' ? { value: value } : { error: '真偽値ではありません' };
+        case 'enum':
+            return spec.values.indexOf(value) !== -1 ? { value: value } : { error: spec.values.join(' / ') + ' のいずれでもありません' };
+        default:
+            return { error: '検証できない項目です' };
+    }
+}
+
+/** 既知の項目だけを検証して新しいオブジェクトへ写す（__proto__ などの未知のキーは落ちる） */
+function normalizeBySchema(obj, schema) {
     var errors = [];
-    if (!data) {
+    var value = {};
+    Object.keys(schema).forEach(function (field) {
+        var raw = hasOwn(obj, field) ? obj[field] : undefined;
+        var r = checkImportValue(raw, schema[field]);
+        if (r.error) errors.push({ field: field, message: r.error });
+        else if (r.value !== undefined) value[field] = r.value;
+    });
+    return { errors: errors, value: value };
+}
+
+var photoSpec = F.custom(function (value) {
+    if (value === undefined || value === null || value === '') return { value: value === undefined ? undefined : '' };
+    return isSafePhotoDataUrl(value) ? { value: value } : { error: '画像（data:image の png/jpeg/webp/gif）ではありません' };
+});
+
+var janSpec = F.custom(function (value) {
+    if (value === undefined || value === null || value === '') return { value: value === undefined ? undefined : '' };
+    return (typeof value === 'string' && validateJanCode(value).valid) ? { value: value } : { error: 'JANコードが不正です' };
+});
+
+var PRODUCT_SCHEMA = {
+    id: F.id(),
+    productCode: F.str(50),
+    name: F.str(100, true),
+    nameKana: F.str(100),
+    janCode: janSpec,
+    category: F.oneOf(['consumable', 'retail'], true),
+    unit: F.str(20),
+    defaultPrice: F.num(0, MAX_AMOUNT),
+    costPrice: F.num(0, MAX_AMOUNT),
+    minStock: F.int(0, MAX_QUANTITY),
+    trackExpiry: F.bool(),
+    expiryAlertDays: F.int(0, MAX_EXPIRY_ALERT_DAYS),
+    supplier: F.str(100),
+    notes: F.str(1000),
+    photo: photoSpec,
+    isActive: F.bool(),
+    createdAt: F.datetime(),
+    updatedAt: F.datetime()
+};
+
+var TRANSACTION_SCHEMA = {
+    id: F.id(),
+    productId: F.id(),
+    transactionType: F.oneOf(TRANSACTION_TYPES, true),
+    quantity: F.int(-MAX_QUANTITY, MAX_QUANTITY, true),
+    date: F.date(true),
+    lotNumber: F.str(50),
+    expiryDate: F.custom(function (value) {
+        if (value === undefined || value === null || value === '') return { value: value === undefined ? undefined : '' };
+        return isValidDateString(value) ? { value: value } : { error: 'YYYY-MM-DD 形式の実在する日付ではありません' };
+    }),
+    unitCost: F.num(0, MAX_AMOUNT),
+    notes: F.str(1000),
+    countId: F.id(false),
+    createdAt: F.datetime()
+};
+
+var COUNT_ITEM_SCHEMA = {
+    productId: F.id(),
+    productName: F.str(100),
+    productCode: F.str(50),
+    photo: photoSpec,
+    unit: F.str(20),
+    systemQuantity: F.int(-MAX_QUANTITY * 1000, MAX_QUANTITY * 1000),
+    actualQuantity: F.int(0, MAX_QUANTITY),
+    status: F.oneOf(['uncounted', 'counted'])
+};
+
+var countItemsSpec = F.custom(function (value) {
+    if (!Array.isArray(value)) return { error: '配列ではありません' };
+    if (value.length > MAX_COUNT_ITEMS) return { error: MAX_COUNT_ITEMS + '件を超えています' };
+    var out = [];
+    for (var i = 0; i < value.length; i++) {
+        if (!isPlainObject(value[i])) return { error: (i + 1) + '件目がオブジェクトではありません' };
+        var r = normalizeBySchema(value[i], COUNT_ITEM_SCHEMA);
+        if (r.errors.length) return { error: (i + 1) + '件目の ' + r.errors[0].field + ': ' + r.errors[0].message };
+        if (r.value.actualQuantity === undefined) r.value.actualQuantity = null;
+        out.push(r.value);
+    }
+    return { value: out };
+});
+
+var COUNT_SCHEMA = {
+    id: F.id(),
+    countDate: F.date(true),
+    status: F.oneOf(['in_progress', 'completed'], true),
+    items: countItemsSpec,
+    createdAt: F.datetime(),
+    completedAt: F.datetime()
+};
+
+var BUSINESS_INFO_SCHEMA = {
+    businessName: F.str(200), contactName: F.str(200), zipCode: F.str(20), address: F.str(300), phone: F.str(50)
+};
+var CLINIC_INFO_SCHEMA = {
+    clinicName: F.str(200), ownerName: F.str(200), zipCode: F.str(20), address: F.str(300), phone: F.str(50)
+};
+var INVENTORY_SETTINGS_SCHEMA = {
+    lowStockThreshold: F.int(0, MAX_QUANTITY),
+    expiryWarningDays: F.int(0, MAX_EXPIRY_ALERT_DAYS),
+    scanSoundEnabled: F.bool(),
+    defaultTransactionType: F.oneOf(FORM_TRANSACTION_TYPES)
+};
+/** インポートで受け付ける設定（これ以外のキーは読み飛ばす） */
+var IMPORT_SETTING_SCHEMAS = {
+    business_info: BUSINESS_INFO_SCHEMA,
+    clinic_info: CLINIC_INFO_SCHEMA,
+    inventory_settings: INVENTORY_SETTINGS_SCHEMA
+};
+
+function normalizeImportSettings(raw, push) {
+    var out = {};
+    if (raw === undefined || raw === null) return out;
+    var entries = [];
+    if (Array.isArray(raw)) {
+        raw.forEach(function (s, i) {
+            if (!isPlainObject(s) || typeof s.id !== 'string') { push('settings[' + i + ']: 形式が不正です'); return; }
+            entries.push([s.id, s.value]);
+        });
+    } else if (isPlainObject(raw)) {
+        Object.keys(raw).forEach(function (k) { entries.push([k, raw[k]]); });
+    } else {
+        push('settingsはオブジェクトまたは配列である必要があります');
+        return out;
+    }
+    entries.forEach(function (entry) {
+        var key = entry[0];
+        var value = entry[1];
+        if (key === 'notification_enabled') {
+            if (typeof value === 'boolean') out[key] = value;
+            else push('settings.notification_enabled: 真偽値ではありません');
+            return;
+        }
+        if (!hasOwn(IMPORT_SETTING_SCHEMAS, key)) return;
+        if (!isPlainObject(value)) { push('settings.' + key + ': オブジェクトではありません'); return; }
+        var r = normalizeBySchema(value, IMPORT_SETTING_SCHEMAS[key]);
+        if (r.errors.length) { push('settings.' + key + '.' + r.errors[0].field + ': ' + r.errors[0].message); return; }
+        out[key] = r.value;
+    });
+    return out;
+}
+
+/**
+ * インポートデータを全件・全項目で検証し、検証済みの新しいデータを返す
+ * - 商品・取引・棚卸は既知の項目だけを写す（未知のキー・__proto__ は落ちる）
+ * - 同じファイルの中で id が重複したら拒否。有効な商品どうしで商品コードが重複したら拒否
+ * - 取引の数量は整数で、種別ごとの符号に合うこと。日付・期限は実在する日付
+ * - 取引の productId は、ファイル内の商品か既存の商品（options.existingProductIds）を指すこと
+ * - 進行中の棚卸はファイル内に1件まで
+ * - 設定は business_info・clinic_info・inventory_settings・notification_enabled だけを形まで照合し、ほかは読み飛ばす
+ * - エラーは先頭 IMPORT_MAX_ERRORS 件まで
+ * @param {object} data
+ * @param {object} [options] - {existingProductIds: string[]}
+ * @returns {{valid: boolean, errors: string[], data?: object, counts?: object}}
+ */
+function validateImportData(data, options) {
+    var opts = options || {};
+    if (data === null || data === undefined) {
         return { valid: false, errors: ['インポートデータが空です'] };
     }
+    if (!isPlainObject(data)) {
+        return { valid: false, errors: ['データ形式が不正です'] };
+    }
+    var errors = [];
+    var full = function () { return errors.length >= IMPORT_MAX_ERRORS; };
+    var push = function (msg) { if (!full()) errors.push(msg); };
+
     if (data.appName !== 'tana') {
-        errors.push('appNameが"tana"ではありません');
+        push('appNameが"tana"ではありません');
     }
-    if (!Array.isArray(data.products)) {
-        errors.push('productsが配列ではありません');
-    } else {
-        data.products.forEach(function (product, index) {
-            if (!product.id) {
-                errors.push('products[' + index + ']にidがありません');
-            }
-        });
-    }
-    if (!Array.isArray(data.stock_transactions)) {
-        errors.push('stock_transactionsが配列ではありません');
-    }
-    if (!Array.isArray(data.inventory_counts)) {
-        errors.push('inventory_countsが配列ではありません');
-    }
-    if (data.settings !== null && data.settings !== undefined) {
-        if (typeof data.settings !== 'object') {
-            errors.push('settingsはオブジェクトまたは配列である必要があります');
+    var arrayKeys = ['products', 'stock_transactions', 'inventory_counts'];
+    var arrays = {};
+    arrayKeys.forEach(function (key) {
+        if (!Array.isArray(data[key])) {
+            push(key + 'が配列ではありません');
+            arrays[key] = [];
+        } else if (data[key].length > IMPORT_MAX_COUNTS[key]) {
+            push(key + 'が' + IMPORT_MAX_COUNTS[key] + '件を超えています');
+            arrays[key] = [];
+        } else {
+            arrays[key] = data[key];
         }
-    }
-    return { valid: errors.length === 0, errors: errors };
+    });
+    if (errors.length) return { valid: false, errors: errors };
+
+    var normalizeArray = function (key, schema, extraCheck) {
+        var out = [];
+        var ids = new Set();
+        for (var i = 0; i < arrays[key].length && !full(); i++) {
+            var where = key + '[' + i + ']';
+            var item = arrays[key][i];
+            if (!isPlainObject(item)) { push(where + ': オブジェクトではありません'); continue; }
+            if (key === 'products' && isBlank(item.id)) { push('products[' + i + ']にidがありません'); continue; }
+            var r = normalizeBySchema(item, schema);
+            if (r.errors.length) {
+                r.errors.forEach(function (e) { push(where + '.' + e.field + ': ' + e.message); });
+                continue;
+            }
+            if (ids.has(r.value.id)) { push(where + '.id: 同じファイルの中で重複しています'); continue; }
+            ids.add(r.value.id);
+            var msg = extraCheck ? extraCheck(r.value) : null;
+            if (msg) { push(where + msg); continue; }
+            out.push(r.value);
+        }
+        return { out: out, ids: ids };
+    };
+
+    var activeCodes = new Set();
+    var products = normalizeArray('products', PRODUCT_SCHEMA, function (p) {
+        if (p.isActive !== false && p.productCode) {
+            if (activeCodes.has(p.productCode)) return '.productCode: 同じファイルの中で重複しています';
+            activeCodes.add(p.productCode);
+        }
+        return null;
+    });
+    var knownProductIds = new Set(products.ids);
+    (Array.isArray(opts.existingProductIds) ? opts.existingProductIds : []).forEach(function (id) { knownProductIds.add(id); });
+    var transactions = normalizeArray('stock_transactions', TRANSACTION_SCHEMA, function (t) {
+        if (!quantitySignMatches(t.transactionType, t.quantity)) return '.quantity: 符号が取引種別に合いません';
+        if (!knownProductIds.has(t.productId)) return '.productId: ファイルにも既存のデータにも無い商品を指しています';
+        return null;
+    });
+    var inProgress = 0;
+    var counts = normalizeArray('inventory_counts', COUNT_SCHEMA, function (c) {
+        if (c.status === 'in_progress' && ++inProgress > 1) return '.status: 進行中の棚卸は1件までです';
+        // 進行中の棚卸は完了すると調整の取引を書くので、品目の商品が実在すること（完了済みは履歴として問わない）
+        if (c.status === 'in_progress') {
+            for (var k = 0; k < c.items.length; k++) {
+                if (!knownProductIds.has(c.items[k].productId)) {
+                    return '.items[' + k + '].productId: ファイルにも既存のデータにも無い商品を指しています';
+                }
+            }
+        }
+        return null;
+    });
+    var settings = normalizeImportSettings(data.settings, push);
+
+    if (errors.length) return { valid: false, errors: errors };
+    return {
+        valid: true,
+        errors: [],
+        counts: {
+            products: products.out.length,
+            stock_transactions: transactions.out.length,
+            inventory_counts: counts.out.length,
+            settings: Object.keys(settings).length
+        },
+        data: {
+            appName: 'tana',
+            products: products.out,
+            stock_transactions: transactions.out,
+            inventory_counts: counts.out,
+            settings: settings
+        }
+    };
 }
 
 // ============================================================
@@ -528,24 +1115,24 @@ function validateImportData(data) {
 // ============================================================
 
 /**
- * Generate next product code "P-NNNN" from existing codes array.
+ * 次の商品コード "P-NNNN"（既存の P-NNNN の最大値＋1 を1回で求める。形の違うコードは数えない）
  * @param {Array} existingCodes - e.g. ["P-0001", "P-0003"]
  * @returns {string}
+ * @throws 上限（P-9999）を超えるとき
  */
 function generateProductCode(existingCodes) {
-    if (!Array.isArray(existingCodes) || existingCodes.length === 0) {
-        return 'P-0001';
-    }
     var maxNum = 0;
-    existingCodes.forEach(function (code) {
-        var match = String(code).match(/^P-(\d{4})$/);
-        if (match) {
-            var num = parseInt(match[1], 10);
-            if (num > maxNum) {
-                maxNum = num;
+    if (Array.isArray(existingCodes)) {
+        existingCodes.forEach(function (code) {
+            var match = typeof code === 'string' ? /^P-(\d{4})$/.exec(code) : null;
+            if (match) {
+                var num = parseInt(match[1], 10);
+                if (num > maxNum) {
+                    maxNum = num;
+                }
             }
-        }
-    });
+        });
+    }
     var next = maxNum + 1;
     if (next > 9999) {
         throw new Error('商品コードが上限（P-9999）に達しました');
@@ -562,24 +1149,22 @@ function generateProductCode(existingCodes) {
 // ============================================================
 
 /**
- * Format date string to "YYYY/MM/DD".
- * @param {string} dateStr
+ * 日付を "YYYY/MM/DD" にする。"YYYY-MM-DD" は地方時の日付として読む
+ * @param {string|Date} dateStr
  * @returns {string}
  */
 function formatDate(dateStr) {
     if (!dateStr) {
         return '---';
     }
-    var d = new Date(dateStr);
-    if (isNaN(d.getTime())) {
+    var d = dateStr instanceof Date ? dateStr : parseDateOnly(dateStr);
+    if (!d && typeof dateStr === 'string' && !DATE_ONLY_RE.test(dateStr)) {
+        d = new Date(dateStr);
+    }
+    if (!d || isNaN(d.getTime())) {
         return '---';
     }
-    var year = d.getFullYear();
-    var month = String(d.getMonth() + 1);
-    var day = String(d.getDate());
-    if (month.length < 2) month = '0' + month;
-    if (day.length < 2) day = '0' + day;
-    return year + '/' + month + '/' + day;
+    return formatLocalDate(d).replace(/-/g, '/');
 }
 
 /**
@@ -698,13 +1283,7 @@ function filterByCategory(products, category) {
  */
 function buildStockSummaryReport(products, transactions) {
     if (!Array.isArray(products)) return [];
-    var stockMap = {};
-    if (Array.isArray(transactions)) {
-        transactions.forEach(function(tx) {
-            if (!stockMap[tx.productId]) stockMap[tx.productId] = 0;
-            stockMap[tx.productId] += tx.quantity;
-        });
-    }
+    var stockMap = buildStockMap(transactions);
     return products.map(function (p) {
         var currentStock = stockMap[p.id] !== undefined ? stockMap[p.id] : 0;
         var minStock = Number(p.minStock) || 0;
@@ -731,9 +1310,9 @@ function buildStockSummaryReport(products, transactions) {
  */
 function buildTransactionReport(transactions, products, filters) {
     if (!Array.isArray(transactions)) return [];
-    var productMap = {};
+    var productMap = Object.create(null);
     if (Array.isArray(products)) {
-        products.forEach(function(p) { productMap[p.id] = p; });
+        products.forEach(function(p) { if (p && typeof p.id === 'string') productMap[p.id] = p; });
     }
     filters = filters || {};
     var startDate = filters.startDate || filters.dateFrom || '';
@@ -768,49 +1347,44 @@ function buildTransactionReport(transactions, products, filters) {
 }
 
 /**
- * Build expiry report from transactions and products.
+ * 使用期限レポート。期限管理する商品について、FEFO で割り当てた残量が正で期限のあるロットだけを並べる
+ * status: expired（期限日 < 基準日）/ warning（基準日 <= 期限日 <= 基準日 + アラート日数）/ normal
  * @param {Array} transactions
  * @param {Array} products
+ * @param {Date|string} [refDate] - 基準日（省略時は今日）
+ * @param {number} [defaultAlertDays] - 在庫設定の expiryWarningDays
  * @returns {Array}
  */
-function buildExpiryReport(transactions, products) {
+function buildExpiryReport(transactions, products, refDate, defaultAlertDays) {
     if (!Array.isArray(transactions) || !Array.isArray(products)) return [];
-    var expiryProducts = products.filter(function(p) { return p.trackExpiry; });
-    var productMap = {};
-    expiryProducts.forEach(function(p) { productMap[p.id] = p; });
-    // Build lot-level stock from transactions
-    var lotMap = {};
-    transactions.forEach(function(tx) {
-        if (!productMap[tx.productId] || !tx.lotNumber || !tx.expiryDate) return;
-        var key = tx.productId + '|' + tx.lotNumber;
-        if (!lotMap[key]) lotMap[key] = { productId: tx.productId, lotNumber: tx.lotNumber, expiryDate: tx.expiryDate, quantity: 0 };
-        lotMap[key].quantity += tx.quantity;
+    var ref = refDate === undefined ? new Date() : refDate;
+    var productMap = Object.create(null);
+    products.forEach(function(p) { if (p && p.trackExpiry && typeof p.id === 'string') productMap[p.id] = p; });
+    var lotMap = buildLotBalanceMap(transactions.filter(function (tx) {
+        return tx && typeof tx.productId === 'string' && productMap[tx.productId];
+    }));
+    var rows = [];
+    Object.keys(lotMap).forEach(function (pid) {
+        var p = productMap[pid];
+        var alertDays = resolveExpiryAlertDays(p, defaultAlertDays);
+        lotMap[pid].forEach(function (lot) {
+            if (!lot.expiryDate) return;
+            var status = getExpiryStatus(lot.expiryDate, alertDays, ref);
+            rows.push({
+                productId: pid,
+                productName: p.name || '',
+                lotNumber: lot.lotNumber,
+                expiryDate: lot.expiryDate,
+                quantity: lot.quantity,
+                daysUntil: daysUntilExpiry(lot.expiryDate, ref),
+                status: status === 'ok' ? 'normal' : status
+            });
+        });
     });
-    var today = formatDate(new Date());
-    var lots = [];
-    var keys = Object.keys(lotMap);
-    for (var i = 0; i < keys.length; i++) {
-        lots.push(lotMap[keys[i]]);
-    }
-    return lots.filter(function(lot) {
-        return lot.quantity > 0;
-    }).map(function(lot) {
-        var p = productMap[lot.productId];
-        var daysUntil = Math.ceil((new Date(lot.expiryDate) - new Date(today)) / 86400000);
-        var alertDays = p ? (Number(p.expiryAlertDays) || 30) : 30;
-        var status = daysUntil <= 0 ? 'expired'
-            : daysUntil <= 30 ? 'critical'
-            : daysUntil <= alertDays ? 'warning' : 'normal';
-        return {
-            productId: lot.productId,
-            productName: p ? p.name : '',
-            lotNumber: lot.lotNumber,
-            expiryDate: lot.expiryDate,
-            quantity: lot.quantity,
-            daysUntil: daysUntil,
-            status: status
-        };
-    }).sort(function(a, b) { return a.daysUntil - b.daysUntil; });
+    return rows.sort(function(a, b) {
+        if (a.daysUntil !== b.daysUntil) return a.daysUntil - b.daysUntil;
+        return String(a.productName).localeCompare(String(b.productName));
+    });
 }
 
 /**
@@ -849,71 +1423,69 @@ function buildVarianceReport(inventoryCount) {
  */
 function getCategoryLabel(category) {
     var labels = { consumable: '消耗品', retail: '物販' };
-    return labels[category] || category || '';
+    if (typeof category === 'string' && hasOwn(labels, category)) return labels[category];
+    return category || '';
 }
 
 // ============================================================
 // Module Export (Node.js and Browser)
 // ============================================================
 
+var TanaCalcExports = {
+    TRANSACTION_TYPES: TRANSACTION_TYPES,
+    FORM_TRANSACTION_TYPES: FORM_TRANSACTION_TYPES,
+    OUTGOING_TYPES: OUTGOING_TYPES,
+    MAX_EXPIRY_ALERT_DAYS: MAX_EXPIRY_ALERT_DAYS,
+    MAX_QUANTITY: MAX_QUANTITY,
+    MAX_AMOUNT: MAX_AMOUNT,
+    DEFAULT_EXPIRY_ALERT_DAYS: DEFAULT_EXPIRY_ALERT_DAYS,
+    IMPORT_MAX_FILE_BYTES: IMPORT_MAX_FILE_BYTES,
+    IMPORT_MAX_COUNTS: IMPORT_MAX_COUNTS,
+    quantityOf: quantityOf,
+    calculateCurrentStock: calculateCurrentStock,
+    buildStockMap: buildStockMap,
+    calculateLotBalances: calculateLotBalances,
+    calculateStockByLot: calculateStockByLot,
+    buildLotBalanceMap: buildLotBalanceMap,
+    calculateStockValue: calculateStockValue,
+    parseDateOnly: parseDateOnly,
+    isValidDateString: isValidDateString,
+    formatLocalDate: formatLocalDate,
+    daysUntilExpiry: daysUntilExpiry,
+    resolveExpiryAlertDays: resolveExpiryAlertDays,
+    getExpiryStatus: getExpiryStatus,
+    getExpiringItems: getExpiringItems,
+    sortByExpiry: sortByExpiry,
+    calculateVariance: calculateVariance,
+    generateVarianceReport: generateVarianceReport,
+    buildAdjustmentTransactions: buildAdjustmentTransactions,
+    getLowStockAlerts: getLowStockAlerts,
+    getExpiryAlerts: getExpiryAlerts,
+    validateProduct: validateProduct,
+    validateTransaction: validateTransaction,
+    validateJanCode: validateJanCode,
+    parseQuantityInput: parseQuantityInput,
+    parseAmountInput: parseAmountInput,
+    isSafePhotoDataUrl: isSafePhotoDataUrl,
+    normalizeInventorySettings: normalizeInventorySettings,
+    checkImportFileSize: checkImportFileSize,
+    validateImportData: validateImportData,
+    generateProductCode: generateProductCode,
+    formatDate: formatDate,
+    formatCurrency: formatCurrency,
+    escapeHtml: escapeHtml,
+    searchProducts: searchProducts,
+    sortProducts: sortProducts,
+    filterByCategory: filterByCategory,
+    buildStockSummaryReport: buildStockSummaryReport,
+    buildTransactionReport: buildTransactionReport,
+    buildExpiryReport: buildExpiryReport,
+    buildVarianceReport: buildVarianceReport,
+    getCategoryLabel: getCategoryLabel
+};
+
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = {
-        calculateCurrentStock: calculateCurrentStock,
-        calculateStockByLot: calculateStockByLot,
-        calculateStockValue: calculateStockValue,
-        getExpiryStatus: getExpiryStatus,
-        getExpiringItems: getExpiringItems,
-        sortByExpiry: sortByExpiry,
-        calculateVariance: calculateVariance,
-        generateVarianceReport: generateVarianceReport,
-        buildAdjustmentTransactions: buildAdjustmentTransactions,
-        getLowStockAlerts: getLowStockAlerts,
-        getExpiryAlerts: getExpiryAlerts,
-        validateProduct: validateProduct,
-        validateTransaction: validateTransaction,
-        validateJanCode: validateJanCode,
-        validateImportData: validateImportData,
-        generateProductCode: generateProductCode,
-        formatDate: formatDate,
-        formatCurrency: formatCurrency,
-        escapeHtml: escapeHtml,
-        searchProducts: searchProducts,
-        sortProducts: sortProducts,
-        filterByCategory: filterByCategory,
-        buildStockSummaryReport: buildStockSummaryReport,
-        buildTransactionReport: buildTransactionReport,
-        buildExpiryReport: buildExpiryReport,
-        buildVarianceReport: buildVarianceReport,
-        getCategoryLabel: getCategoryLabel
-    };
+    module.exports = TanaCalcExports;
 } else {
-    window.TanaCalc = {
-        calculateCurrentStock: calculateCurrentStock,
-        calculateStockByLot: calculateStockByLot,
-        calculateStockValue: calculateStockValue,
-        getExpiryStatus: getExpiryStatus,
-        getExpiringItems: getExpiringItems,
-        sortByExpiry: sortByExpiry,
-        calculateVariance: calculateVariance,
-        generateVarianceReport: generateVarianceReport,
-        buildAdjustmentTransactions: buildAdjustmentTransactions,
-        getLowStockAlerts: getLowStockAlerts,
-        getExpiryAlerts: getExpiryAlerts,
-        validateProduct: validateProduct,
-        validateTransaction: validateTransaction,
-        validateJanCode: validateJanCode,
-        validateImportData: validateImportData,
-        generateProductCode: generateProductCode,
-        formatDate: formatDate,
-        formatCurrency: formatCurrency,
-        escapeHtml: escapeHtml,
-        searchProducts: searchProducts,
-        sortProducts: sortProducts,
-        filterByCategory: filterByCategory,
-        buildStockSummaryReport: buildStockSummaryReport,
-        buildTransactionReport: buildTransactionReport,
-        buildExpiryReport: buildExpiryReport,
-        buildVarianceReport: buildVarianceReport,
-        getCategoryLabel: getCategoryLabel
-    };
+    window.TanaCalc = TanaCalcExports;
 }
