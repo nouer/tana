@@ -2624,4 +2624,95 @@ describeE2E('Tana E2E Tests', () => {
             });
         });
     });
+
+    // =========================================================================
+    // 14. ユーザーマニュアルへの導線 (E2E-MAN-001~004)
+    // =========================================================================
+    describe('14. ユーザーマニュアルへの導線', () => {
+        const getLink = (selector) => page.$eval(selector, el => ({
+            href: el.getAttribute('href'),
+            target: el.getAttribute('target'),
+            rel: el.getAttribute('rel') || '',
+            text: el.textContent.trim(),
+            visible: !!(el.offsetWidth || el.offsetHeight)
+        }));
+
+        afterAll(async () => {
+            await page.setViewport({ width: 1280, height: 800 });
+        });
+
+        test('E2E-MAN-001: ヘッダーに「使い方」リンク（どのタブでも見える）', async () => {
+            const tabNames = ['dashboard', 'products', 'transactions', 'inventory', 'reports', 'settings'];
+            for (const tabName of tabNames) {
+                await switchToTab(tabName);
+                const link = await getLink('header.app-header #header-manual-link');
+                expect(link.visible).toBe(true);
+                expect(link.href).toBe('/manual.html');
+                expect(link.target).toBe('_blank');
+                expect(link.rel).toContain('noopener');
+                expect(link.text).toContain('使い方');
+            }
+        });
+
+        test('E2E-MAN-002: 設定のアプリ情報に「ユーザーマニュアル」ボタン', async () => {
+            await switchToTab('settings');
+            const inAppInfo = await page.$eval('#settings-manual-link', el => {
+                const card = el.closest('section.card');
+                const h3 = card ? card.querySelector('h3') : null;
+                return h3 ? h3.textContent.trim() : null;
+            });
+            expect(inAppInfo).toBe('アプリ情報');
+            const link = await getLink('#settings-manual-link');
+            expect(link.visible).toBe(true);
+            expect(link.href).toBe('/manual.html');
+            expect(link.target).toBe('_blank');
+            expect(link.rel).toContain('noopener');
+            expect(link.text).toContain('ユーザーマニュアル');
+        });
+
+        test('E2E-MAN-003: リンク先のマニュアルが開ける', async () => {
+            const result = await page.evaluate(async () => {
+                const res = await fetch('/manual.html', { cache: 'no-store' });
+                const text = await res.text();
+                return { status: res.status, hasTitle: text.includes('ユーザーマニュアル') };
+            });
+            expect(result.status).toBe(200);
+            expect(result.hasTitle).toBe(true);
+        });
+
+        test('E2E-MAN-004: 「使い方」がBuild表示・タイトルと重ならない（PC幅・スマホ幅）', async () => {
+            for (const viewport of [{ width: 1280, height: 800 }, { width: 375, height: 812 }]) {
+                await page.setViewport(viewport);
+                await switchToTab('dashboard');
+                await page.evaluate(() => {
+                    // Build表示が空だと重なりを検査できないので、実際の表示と同じ長さの文字を入れる
+                    const info = document.getElementById('app-info-display');
+                    if (info && !info.textContent.trim()) info.textContent = 'Build: 2026-01-01 00:00:00 JST';
+                });
+                const boxes = await page.evaluate(() => {
+                    const rect = (el) => {
+                        const r = el.getBoundingClientRect();
+                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+                    };
+                    const title = document.querySelector('.app-header h1');
+                    const range = document.createRange();
+                    range.selectNodeContents(title);
+                    return {
+                        link: rect(document.getElementById('header-manual-link')),
+                        build: rect(document.getElementById('app-info-display')),
+                        title: rect(range),
+                        header: rect(document.querySelector('.app-header')),
+                        viewportWidth: window.innerWidth
+                    };
+                });
+                const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                expect(overlaps(boxes.link, boxes.build)).toBe(false);
+                expect(overlaps(boxes.link, boxes.title)).toBe(false);
+                // ヘッダーの中に収まり、画面からはみ出さない
+                expect(boxes.link.top).toBeGreaterThanOrEqual(boxes.header.top);
+                expect(boxes.link.bottom).toBeLessThanOrEqual(boxes.header.bottom);
+                expect(boxes.link.right).toBeLessThanOrEqual(boxes.viewportWidth);
+            }
+        });
+    });
 });

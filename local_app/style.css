@@ -144,6 +144,31 @@ ul, ol {
     display: none;
 }
 
+/* ヘッダー右の「使い方」。右上の Build 表示（top: 6px の1行）と重ならないよう、ヘッダーの下寄せにする */
+.header-manual-link {
+    margin-left: auto;
+    align-self: flex-end;
+    margin-bottom: 3px;
+    padding: 1px 10px;
+    border: 1px solid rgba(255, 255, 255, 0.7);
+    border-radius: 999px;
+    color: #fff;
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.header-manual-link:hover,
+.header-manual-link:focus-visible {
+    background: rgba(255, 255, 255, 0.18);
+}
+
+/* 設定「アプリ情報」: 「アップデートを確認」の下に並べる */
+.settings-manual-link {
+    margin-top: 8px;
+}
+
 /* --- 7. Update Banner --- */
 #update-banner {
     position: fixed;

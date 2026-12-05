@@ -21,6 +21,7 @@
 
 - タイトル: 「Tana - 在庫管理」（font-size: 17px、font-weight: 700、letter-spacing: -0.01em）
 - サブタイトル: `display: none` で非表示
+- 「使い方」リンク（`#header-manual-link`）: ヘッダー右端に配置し、`/manual.html` を別タブで開く（`target="_blank" rel="noopener"`）。右上の Build 表示と重ならないよう、ヘッダー内で下寄せにする（`align-self: flex-end`）
 
 ### 1.2 メインタブナビゲーション
 
@@ -712,6 +713,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | ビルド日時 | `app-build-time` | `window.APP_INFO.buildTime` の値 |
 
 - 「アップデートを確認」ボタン: Service Worker の更新を確認
+- 「ユーザーマニュアル」ボタン（`settings-manual-link`）: `/manual.html` を別タブで開く
 
 ---
 
