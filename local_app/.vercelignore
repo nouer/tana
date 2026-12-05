@@ -1,0 +1,4 @@
+# テストは配信しない（Vercel のルートディレクトリは local_app）。vercel.json の転送は、外し損ねたときの保険
+*.test.js
+*.spec.js
+e2e.helpers.js
