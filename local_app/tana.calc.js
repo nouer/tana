@@ -16,6 +16,10 @@ var FORM_TRANSACTION_TYPES = ['receive', 'use', 'sell'];
 var MAX_QUANTITY = 999999;
 /** 金額（単価・価格）の上限（円） */
 var MAX_AMOUNT = 999999999;
+/** 在庫（取引の合計）として扱える範囲。棚卸の品目の帳簿在庫・自動補完した実数はこの範囲に収まる */
+var MAX_STOCK = MAX_QUANTITY * 1000;
+/** 棚卸の調整1件の数量の上限。帳簿在庫（±MAX_STOCK）と数えた実数（0〜MAX_QUANTITY）の差まで */
+var MAX_ADJUST_QUANTITY = MAX_STOCK + MAX_QUANTITY;
 var MAX_EXPIRY_ALERT_DAYS = 3650;
 var DEFAULT_EXPIRY_ALERT_DAYS = 30;
 
@@ -633,8 +637,16 @@ function validateProduct(product) {
     if (product.nameKana !== null && product.nameKana !== undefined && product.nameKana !== '') {
         if (!/^[぀-ゟー\s0-9a-zA-Z・\-]+$/.test(product.nameKana)) {
             errors.push('ふりがなに使用できない文字が含まれています');
+        } else if (product.nameKana.length > 100) {
+            errors.push('ふりがなは100文字以内で入力してください');
         }
     }
+    // 文字数の上限はインポートの検証（PRODUCT_SCHEMA）と同じ。画面で保存できた商品は必ず復元できる
+    [['unit', '単位', 20], ['supplier', '仕入先', 100], ['notes', '備考', 1000]].forEach(function (f) {
+        if (!isBlank(product[f[0]]) && String(product[f[0]]).length > f[2]) {
+            errors.push(f[1] + 'は' + f[2] + '文字以内で入力してください');
+        }
+    });
     // Numeric validations
     if (!isBlank(product.defaultPrice) && !isNumInRange(product.defaultPrice, 0, MAX_AMOUNT)) {
         errors.push('販売価格は0以上の数値を入力してください');
@@ -654,6 +666,11 @@ function validateProduct(product) {
 /**
  * 取引の数量の符号が種別に合うか（入庫は正、使用・販売・廃棄は負、調整は0以外）
  */
+/** 取引の数量の絶対値の上限。棚卸の調整だけは在庫との差なので MAX_ADJUST_QUANTITY まで */
+function quantityLimit(type) {
+    return type === 'adjust' ? MAX_ADJUST_QUANTITY : MAX_QUANTITY;
+}
+
 function quantitySignMatches(type, q) {
     if (type === 'receive') return q > 0;
     if (OUTGOING_TYPES.indexOf(type) !== -1) return q < 0;
@@ -685,8 +702,8 @@ function validateTransaction(transaction) {
         errors.push('数量は必須です');
     } else if (typeof q !== 'number' || !Number.isFinite(q) || q === 0) {
         errors.push('数量は0以外の数値を入力してください');
-    } else if (!Number.isSafeInteger(q) || Math.abs(q) > MAX_QUANTITY) {
-        errors.push('数量は' + MAX_QUANTITY + '以下の整数で入力してください');
+    } else if (!Number.isSafeInteger(q) || Math.abs(q) > quantityLimit(transaction.transactionType)) {
+        errors.push('数量は' + quantityLimit(transaction.transactionType) + '以下の整数で入力してください');
     } else if (typeOk && !quantitySignMatches(transaction.transactionType, q)) {
         errors.push('数量の符号が取引種別に合いません');
     }
@@ -897,7 +914,7 @@ var TRANSACTION_SCHEMA = {
     id: F.id(),
     productId: F.id(),
     transactionType: F.oneOf(TRANSACTION_TYPES, true),
-    quantity: F.int(-MAX_QUANTITY, MAX_QUANTITY, true),
+    quantity: F.int(-MAX_ADJUST_QUANTITY, MAX_ADJUST_QUANTITY, true),
     date: F.date(true),
     lotNumber: F.str(50),
     expiryDate: F.custom(function (value) {
@@ -916,8 +933,9 @@ var COUNT_ITEM_SCHEMA = {
     productCode: F.str(50),
     photo: photoSpec,
     unit: F.str(20),
-    systemQuantity: F.int(-MAX_QUANTITY * 1000, MAX_QUANTITY * 1000),
-    actualQuantity: F.int(0, MAX_QUANTITY),
+    systemQuantity: F.int(-MAX_STOCK, MAX_STOCK),
+    // 完了した棚卸では、数えなかった品目に帳簿在庫（負もありうる）が入る。進行中の棚卸は 0〜MAX_QUANTITY（下の検査）
+    actualQuantity: F.int(-MAX_STOCK, MAX_STOCK),
     status: F.oneOf(['uncounted', 'counted'])
 };
 
@@ -925,10 +943,14 @@ var countItemsSpec = F.custom(function (value) {
     if (!Array.isArray(value)) return { error: '配列ではありません' };
     if (value.length > MAX_COUNT_ITEMS) return { error: MAX_COUNT_ITEMS + '件を超えています' };
     var out = [];
+    var seen = new Set();
     for (var i = 0; i < value.length; i++) {
         if (!isPlainObject(value[i])) return { error: (i + 1) + '件目がオブジェクトではありません' };
         var r = normalizeBySchema(value[i], COUNT_ITEM_SCHEMA);
         if (r.errors.length) return { error: (i + 1) + '件目の ' + r.errors[0].field + ': ' + r.errors[0].message };
+        // 同じ商品が2回あると、完了したときに調整を二重に書く
+        if (seen.has(r.value.productId)) return { error: 'items[' + i + '].productId: 同じ商品が棚卸に2回入っています' };
+        seen.add(r.value.productId);
         if (r.value.actualQuantity === undefined) r.value.actualQuantity = null;
         out.push(r.value);
     }
@@ -962,6 +984,61 @@ var IMPORT_SETTING_SCHEMAS = {
     clinic_info: CLINIC_INFO_SCHEMA,
     inventory_settings: INVENTORY_SETTINGS_SCHEMA
 };
+
+var SETTING_LABELS = {
+    businessName: '事業者名', contactName: '担当者名', clinicName: '事業者名', ownerName: '担当者名',
+    zipCode: '郵便番号', address: '住所', phone: '電話番号',
+    lowStockThreshold: '在庫アラートの閾値', expiryWarningDays: '期限アラートの日数',
+    scanSoundEnabled: 'スキャン音', defaultTransactionType: '既定の取引種別'
+};
+
+/**
+ * 画面から保存する設定を、インポートと同じ規則で検証する（保存できた設定は必ず復元できる）
+ * @param {string} key - business_info / clinic_info / inventory_settings
+ * @param {object} value
+ * @returns {{valid: boolean, errors: string[]}}
+ */
+function validateSettingValue(key, value) {
+    if (!hasOwn(IMPORT_SETTING_SCHEMAS, key)) return { valid: false, errors: ['保存できない設定です'] };
+    if (!isPlainObject(value)) return { valid: false, errors: ['設定の形が不正です'] };
+    var r = normalizeBySchema(value, IMPORT_SETTING_SCHEMAS[key]);
+    var errors = r.errors.map(function (e) {
+        var spec = IMPORT_SETTING_SCHEMAS[key][e.field];
+        var label = SETTING_LABELS[e.field] || e.field;
+        return spec.kind === 'str' && typeof value[e.field] === 'string'
+            ? label + 'は' + spec.max + '文字以内で入力してください'
+            : label + ': ' + e.message;
+    });
+    return { valid: errors.length === 0, errors: errors };
+}
+
+/**
+ * 棚卸の完了で書こうとしている棚卸と調整の取引を、インポートと同じ規則で検証する
+ * （完了してから書き出したバックアップが、インポートで拒否されないように）
+ * @param {object} completed - 完了した棚卸（status: completed）
+ * @param {object[]} adjustTransactions - 生成した調整の取引
+ * @returns {string|null} 拒否する理由。問題が無ければ null
+ */
+function validateCountCompletion(completed, adjustTransactions) {
+    var seen = new Set();
+    var items = Array.isArray(completed && completed.items) ? completed.items : [];
+    for (var i = 0; i < items.length; i++) {
+        if (seen.has(items[i].productId)) {
+            return '同じ商品が棚卸に2回入っています（' + (items[i].productName || items[i].productId) + '）。棚卸を中止してやり直してください';
+        }
+        seen.add(items[i].productId);
+        if (Math.abs(items[i].systemQuantity) > MAX_STOCK) {
+            return '在庫が上限（' + MAX_STOCK + '）を超える商品があるため、棚卸を完了できません（' + (items[i].productName || items[i].productId) + '）';
+        }
+    }
+    var cr = normalizeBySchema(completed, COUNT_SCHEMA);
+    if (cr.errors.length) return '棚卸の記録が不正です（' + cr.errors[0].field + ': ' + cr.errors[0].message + '）';
+    for (var k = 0; k < adjustTransactions.length; k++) {
+        var tr = normalizeBySchema(adjustTransactions[k], TRANSACTION_SCHEMA);
+        if (tr.errors.length) return '棚卸の調整が不正です（' + tr.errors[0].field + ': ' + tr.errors[0].message + '）';
+    }
+    return null;
+}
 
 function normalizeImportSettings(raw, push) {
     var out = {};
@@ -1072,6 +1149,7 @@ function validateImportData(data, options) {
     (Array.isArray(opts.existingProductIds) ? opts.existingProductIds : []).forEach(function (id) { knownProductIds.add(id); });
     var transactions = normalizeArray('stock_transactions', TRANSACTION_SCHEMA, function (t) {
         if (!quantitySignMatches(t.transactionType, t.quantity)) return '.quantity: 符号が取引種別に合いません';
+        if (Math.abs(t.quantity) > quantityLimit(t.transactionType)) return '.quantity: ' + quantityLimit(t.transactionType) + 'を超えています';
         if (!knownProductIds.has(t.productId)) return '.productId: ファイルにも既存のデータにも無い商品を指しています';
         return null;
     });
@@ -1083,6 +1161,10 @@ function validateImportData(data, options) {
             for (var k = 0; k < c.items.length; k++) {
                 if (!knownProductIds.has(c.items[k].productId)) {
                     return '.items[' + k + '].productId: ファイルにも既存のデータにも無い商品を指しています';
+                }
+                var aq = c.items[k].actualQuantity;
+                if (aq !== null && (aq < 0 || aq > MAX_QUANTITY)) {
+                    return '.items[' + k + '].actualQuantity: 進行中の棚卸の実数は0〜' + MAX_QUANTITY + 'です';
                 }
             }
         }
@@ -1468,6 +1550,10 @@ var TanaCalcExports = {
     parseAmountInput: parseAmountInput,
     isSafePhotoDataUrl: isSafePhotoDataUrl,
     normalizeInventorySettings: normalizeInventorySettings,
+    validateSettingValue: validateSettingValue,
+    validateCountCompletion: validateCountCompletion,
+    MAX_STOCK: MAX_STOCK,
+    MAX_ADJUST_QUANTITY: MAX_ADJUST_QUANTITY,
     checkImportFileSize: checkImportFileSize,
     validateImportData: validateImportData,
     generateProductCode: generateProductCode,

@@ -1317,10 +1317,15 @@ async function saveTransaction(type) {
         const transaction = form.transaction;
 
         try {
+            const existingTx = await dbGetByIndex('stock_transactions', 'productId', transaction.productId);
+            const currentStock = window.TanaCalc.calculateCurrentStock(existingTx);
+            // 在庫は ±MAX_STOCK まで（棚卸の記録とその書き出しが、インポートの範囲に収まるように）
+            if (Math.abs(currentStock + transaction.quantity) > window.TanaCalc.MAX_STOCK) {
+                showToast('在庫が上限（' + window.TanaCalc.MAX_STOCK + '）を超えるため記録できません（現在: ' + currentStock + '）', 'error');
+                return;
+            }
             // Check if use/sell would result in negative stock
             if (transaction.quantity < 0) {
-                const existingTx = await dbGetByIndex('stock_transactions', 'productId', transaction.productId);
-                const currentStock = window.TanaCalc.calculateCurrentStock(existingTx);
                 if (currentStock + transaction.quantity < 0) {
                     const confirmed = await showConfirm(
                         '在庫がマイナスになります（現在: ' + currentStock + '）。続行しますか？'
@@ -1560,6 +1565,11 @@ async function startNewCount() {
                 return;
             }
             const stockMap = window.TanaCalc.buildStockMap(await dbGetAll('stock_transactions'));
+            const overflow = activeProducts.find(p => Math.abs(stockMap[p.id] || 0) > window.TanaCalc.MAX_STOCK);
+            if (overflow) {
+                showToast('在庫が上限（' + window.TanaCalc.MAX_STOCK + '）を超える商品があるため、棚卸を始められません（' + overflow.name + '）', 'error');
+                return;
+            }
             const items = activeProducts.map(p => ({
                 productId: p.id,
                 productName: p.name,
@@ -1835,31 +1845,29 @@ function applyCountCompletion(count, transactions, autoFill, countStore, txStore
             status: 'counted',
         };
     });
-    let adjusted = 0;
-    items.forEach(item => {
-        const diff = item.actualQuantity - item.systemQuantity;
-        if (diff === 0) return;
-        txStore.add({
-            id: generateId(),
-            productId: item.productId,
-            transactionType: 'adjust',
-            quantity: diff,
-            // 数量は完了時点の在庫との差なので、日付も完了した日にする（棚卸の日は notes と countId に残る）
-            date: getTodayString(),
-            lotNumber: '',
-            expiryDate: '',
-            notes: '棚卸調整 (ID: ' + count.id + ')',
-            countId: count.id,
-            createdAt: now,
-        });
-        adjusted++;
-    });
+    const adjustments = items.filter(item => item.actualQuantity !== item.systemQuantity).map(item => ({
+        id: generateId(),
+        productId: item.productId,
+        transactionType: 'adjust',
+        quantity: item.actualQuantity - item.systemQuantity,
+        // 数量は完了時点の在庫との差なので、日付も完了した日にする（棚卸の日は notes と countId に残る）
+        date: getTodayString(),
+        lotNumber: '',
+        expiryDate: '',
+        notes: '棚卸調整 (ID: ' + count.id + ')',
+        countId: count.id,
+        createdAt: now,
+    }));
     const completed = { ...count, items, status: 'completed', completedAt: now };
+    // 書く前に、インポートと同じ規則で確かめる（重なった品目・上限を超える在庫は、完了させずに止める）
+    const problem = window.TanaCalc.validateCountCompletion(completed, adjustments);
+    if (problem) throw new Error(problem);
+    adjustments.forEach(t => txStore.add(t));
     countStore.put({ ...completed, varianceReport: window.TanaCalc.buildVarianceReport(completed) });
     return {
         total: items.length,
         match: items.filter(i => i.actualQuantity === i.systemQuantity).length,
-        adjusted,
+        adjusted: adjustments.length,
     };
 }
 
@@ -2364,6 +2372,11 @@ async function saveBusinessInfo() {
         phone: getValue('phone'),
     };
 
+    const check = window.TanaCalc.validateSettingValue('business_info', businessInfo);
+    if (!check.valid) {
+        showToast(check.errors[0], 'error');
+        return;
+    }
     try {
         await saveSetting('business_info', businessInfo);
         showToast('事業者情報を保存しました', 'success');

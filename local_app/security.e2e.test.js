@@ -1008,6 +1008,125 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect(adjust).toMatchObject({ productId: 'h1', quantity: -3, date: today });
     });
 
+    /** 設定画面のボタンでエクスポートし、ダウンロードしたファイルのパスを返す */
+    async function exportViaButton() {
+        const downloadDir = fs.mkdtempSync(path.join(TMP_DIR, 'dl-'));
+        const client = await page.target().createCDPSession();
+        await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
+        await clickTab('settings');
+        await resetToast();
+        await page.click('#export-data-btn');
+        await waitToast(/エクスポートしました/);
+        const findExport = () => fs.readdirSync(downloadDir).find(f => /^tana_export_.*\.json$/.test(f));
+        const deadline = Date.now() + 15000;
+        while (!findExport() && Date.now() < deadline) await sleep(100);
+        if (!findExport()) throw new Error('エクスポートのファイルが出ません');
+        return path.join(downloadDir, findExport());
+    }
+
+    async function deleteAllViaButton() {
+        await clickTab('settings');
+        await resetToast();
+        await click('#delete-all-btn');
+        await confirmOk();
+        await page.waitForFunction(() => !!document.getElementById('confirm-delete-input'), { polling: 50 });
+        await page.$eval('#confirm-delete-input', el => { el.value = '削除'; });
+        await click('#confirm-ok-btn');
+        await waitToast(/全データを削除しました/);
+    }
+
+    test('SEC-012: 画面の操作で作った境界のデータ（負の在庫の自動補完・大きな調整）も、エクスポート→全削除→インポートで戻る（R1-2）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'neg1', productCode: 'N-1', name: '負の在庫' }), P({ id: 'big1', productCode: 'B-1', name: '大量入庫' })]);
+        await reload();
+        // 画面で: 負の在庫（使用 5、確認で続行）・999999 の入庫を2回
+        await fillTransaction('use', { productId: 'neg1', quantity: 5 });
+        await resetToast();
+        await click('#save-use-btn');
+        await confirmOk();
+        await waitToast(/記録しました/);
+        for (let i = 0; i < 2; i++) await saveTransactionViaForm('receive', { productId: 'big1', quantity: 999999 });
+        expect(await stockOf('neg1')).toBe(-5);
+        expect(await stockOf('big1')).toBe(1999998);
+        // 画面で棚卸: 大量入庫は 0 と数え、負の在庫は数えずに完了（現在の在庫で補完）
+        await clickTab('inventory');
+        await click('#start-count-btn');
+        await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 2, { polling: 100 });
+        const idx = await page.evaluate(() => [...document.querySelectorAll('#active-count-section .count-item')]
+            .findIndex(el => el.textContent.includes('大量入庫')));
+        await page.evaluate((i) => document.querySelectorAll('#active-count-section .count-item')[i].click(), idx);
+        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await click('.numpad-btn[data-numpad="C"]');
+        await click('.numpad-btn[data-numpad="0"]');
+        await click('#numpad-confirm-btn');
+        await page.waitForFunction(() => document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await resetToast();
+        await clickButtonByText('#active-count-section', '棚卸完了');
+        await confirmOk();
+        await page.waitForFunction(() => /未カウント/.test(document.querySelector('#confirm-dialog .confirm-message').textContent), { polling: 50 });
+        await click('#confirm-ok-btn');
+        await waitToast(/棚卸完了/);
+        expect(await stockOf('big1')).toBe(0);
+        expect(await stockOf('neg1')).toBe(-5);
+
+        const before = {};
+        for (const s of ['products', 'stock_transactions', 'inventory_counts']) before[s] = await dbAll(s);
+        const file = await exportViaButton();
+        await deleteAllViaButton();
+        expect((await dbCounts()).stock_transactions).toBe(0);
+        const result = await importFile(file);
+        expect(result).toMatch(/インポートが完了しました/);
+        const byId = (arr) => Object.fromEntries(arr.map(r => [r.id, r]));
+        for (const s of ['products', 'stock_transactions', 'inventory_counts']) {
+            const after = byId(await dbAll(s));
+            for (const rec of before[s]) {
+                const { varianceReport: _a, ...expected } = rec;
+                const { varianceReport: _b, ...actual } = after[rec.id] || {};
+                expect([s, actual]).toEqual([s, expected]);
+            }
+        }
+    });
+
+    test('BUG-026: 同じ商品が2回入った棚卸は、完了しても調整を二重に書かない（既に DB にある場合。R1-1）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'd1', productCode: 'D-1', name: '重なり' })]);
+        await dbPut('stock_transactions', [T({ id: 'd1r', productId: 'd1', quantity: 10 })]);
+        const item = { productId: 'd1', productName: '重なり', productCode: 'D-1', unit: '個', systemQuantity: 10, actualQuantity: 7, status: 'counted' };
+        await dbPut('inventory_counts', [{ id: 'c-dup', countDate: '2026-12-01', status: 'in_progress', createdAt: '2026-12-01T00:00:00.000Z', items: [item, { ...item }] }]);
+        await reload();
+        await clickTab('inventory');
+        await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 2, { polling: 100 });
+        await resetToast();
+        await clickButtonByText('#active-count-section', '棚卸完了');
+        await confirmOk();
+        await waitToast(/同じ商品|棚卸完了|失敗/);
+        expect(await toastText()).toMatch(/同じ商品/);
+        expect(await stockOf('d1')).toBe(10);
+        expect((await dbAll('inventory_counts'))[0].status).toBe('in_progress');
+    });
+
+    test('BUG-027: インポートで受け付けない長さの値は、画面の保存でも受け付けない（商品の単位・事業者情報。R1-2）', async () => {
+        await openFreshPage({ empty: true });
+        await clickTab('products');
+        await click('#add-product-btn');
+        await page.waitForFunction(() => !document.getElementById('product-form-overlay').hidden && document.getElementById('product-code').value !== '', { polling: 50 });
+        await page.$eval('#product-name', el => { el.value = '単位が長い'; });
+        await page.$eval('#product-unit', el => { el.value = 'あ'.repeat(21); });
+        await resetToast();
+        await click('#save-product-btn');
+        await waitToast(/単位|登録しました/);
+        expect(await toastText()).toMatch(/単位/);
+        expect((await dbCounts()).products).toBe(0);
+
+        await clickTab('settings');
+        await page.$eval('#business-name', el => { el.value = 'a'.repeat(201); });
+        await resetToast();
+        await page.evaluate(() => [...document.querySelectorAll('#tab-settings button')].find(b => b.textContent.trim() === '事業者情報を保存').click());
+        await waitToast(/事業者名|保存しました/);
+        expect(await toastText()).toMatch(/事業者名/);
+        expect((await dbAll('app_settings')).find(r => r.id === 'business_info')).toBeUndefined();
+    });
+
     test('BUG-019: 商品の検索を素早く打ち替えても、最後の条件の一覧になる（⑦）', async () => {
         await openFreshPage();
         await clickTab('products');

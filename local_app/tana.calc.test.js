@@ -1381,6 +1381,46 @@ describe('13. インポートの全件検証（V3）', () => {
         expect(TanaCalc.validateImportData(base({ inventory_counts: [count('completed', 'zzz')] })).valid).toBe(true);
     });
 
+    test('UT-IMP-106c: 1つの棚卸の中で同じ商品が2回出たら拒否する（調整の二重計上を防ぐ。R1-1）', () => {
+        const item = (over) => ({ productId: 'p1', productName: 'x', productCode: 'X', unit: '個', systemQuantity: 10, actualQuantity: 7, status: 'counted', ...over });
+        const count = (items, status) => ({ id: 'c1', countDate: '2026-01-01', status: status || 'in_progress', createdAt: '2026-01-01T00:00:00.000Z', items });
+        const r = TanaCalc.validateImportData(base({ inventory_counts: [count([item(), item()])] }));
+        expect(r.valid).toBe(false);
+        expect(r.errors.join('\n')).toMatch(/items\[1\]\.productId/);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count([item(), item()], 'completed')] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ products: [product(), product({ id: 'p2', productCode: 'P-0002' })], inventory_counts: [count([item(), item({ productId: 'p2' })])] })).valid).toBe(true);
+    });
+
+    test('UT-IMP-106d: アプリが保存しうる値（負の在庫の自動補完・大きな調整）を受け付け、画面で入れられない値は拒否する（R1-2）', () => {
+        const MAX_STOCK = TanaCalc.MAX_STOCK;
+        expect(MAX_STOCK).toBe(TanaCalc.MAX_QUANTITY * 1000);
+        // 棚卸の調整は、在庫の上限と実数の上限の差まで
+        expect(TanaCalc.validateImportData(base({ stock_transactions: [tx({ transactionType: 'adjust', quantity: -1999998 })] })).valid).toBe(true);
+        expect(TanaCalc.validateImportData(base({ stock_transactions: [tx({ transactionType: 'adjust', quantity: MAX_STOCK + TanaCalc.MAX_QUANTITY })] })).valid).toBe(true);
+        expect(TanaCalc.validateImportData(base({ stock_transactions: [tx({ transactionType: 'adjust', quantity: MAX_STOCK + TanaCalc.MAX_QUANTITY + 1 })] })).valid).toBe(false);
+        // 入庫・使用・販売・廃棄は画面の上限（MAX_QUANTITY）まで
+        expect(TanaCalc.validateImportData(base({ stock_transactions: [tx({ quantity: TanaCalc.MAX_QUANTITY + 1 })] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ stock_transactions: [tx({ transactionType: 'use', quantity: -(TanaCalc.MAX_QUANTITY + 1) })] })).valid).toBe(false);
+        // 未カウントを在庫で補完した品目は、負の在庫・大きな在庫のまま
+        const count = (actualQuantity, systemQuantity) => ({ id: 'c1', countDate: '2026-01-01', status: 'completed', createdAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-02T00:00:00.000Z',
+            items: [{ productId: 'p1', productName: 'x', productCode: 'X', unit: '個', systemQuantity, actualQuantity, status: 'counted' }] });
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count(-5, -5)] })).valid).toBe(true);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count(MAX_STOCK, MAX_STOCK)] })).valid).toBe(true);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count(MAX_STOCK + 1, 0)] })).valid).toBe(false);
+    });
+
+    test('UT-IMP-106e: 商品と事業者情報の保存の検証は、インポートの上限と同じ（R1-2）', () => {
+        const ok = { name: 'a', category: 'consumable' };
+        [['unit', 21], ['nameKana', 101], ['supplier', 101], ['notes', 1001], ['productCode', 51], ['name', 101]].forEach(([field, len]) => {
+            const value = field === 'nameKana' ? 'あ'.repeat(len) : 'a'.repeat(len);
+            expect(TanaCalc.validateProduct({ ...ok, [field]: value }).valid).toBe(false);
+            expect(TanaCalc.validateProduct({ ...ok, [field]: value.slice(1) }).valid).toBe(true);
+        });
+        expect(TanaCalc.validateSettingValue('business_info', { businessName: 'a'.repeat(201) }).valid).toBe(false);
+        expect(TanaCalc.validateSettingValue('business_info', { businessName: 'a'.repeat(200), phone: '0'.repeat(50) }).valid).toBe(true);
+        expect(TanaCalc.validateSettingValue('business_info', { phone: '0'.repeat(51) }).valid).toBe(false);
+    });
+
     test('UT-IMP-107: 商品の型・写真・名前・カテゴリを検証する', () => {
         const bad = [
             product({ name: '' }), product({ name: 42 }), product({ category: 'food' }),
