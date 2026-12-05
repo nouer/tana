@@ -1052,11 +1052,15 @@ function findStockOverflow(existingTransactions, importedTransactions, options) 
     var skipExisting = !!(options && options.skipExisting);
     var byId = new Map();
     existingTransactions.forEach(function (t) { byId.set(t.id, t); });
+    // 在庫が変わる商品：取り込む取引の商品と、上書きされる既存の取引の商品（商品が変わると移動元の在庫も変わる）
+    var touched = new Set();
     importedTransactions.forEach(function (t) {
-        if (skipExisting && byId.has(t.id)) return;
+        var prev = byId.get(t.id);
+        if (skipExisting && prev) return;
+        if (prev) touched.add(prev.productId);
+        touched.add(t.productId);
         byId.set(t.id, t);
     });
-    var touched = new Set(importedTransactions.map(function (t) { return t.productId; }));
     var stock = new Map();
     byId.forEach(function (t) {
         if (!touched.has(t.productId)) return;

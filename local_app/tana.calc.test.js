@@ -1438,6 +1438,11 @@ describe('13. インポートの全件検証（V3）', () => {
             .toEqual({ productId: 'p1', stock: MAX + 1 });
         // ちょうど上限は通す。ほかの商品は合わせない
         expect(TanaCalc.findStockOverflow([t('e1', 'p1', MAX - 1)], [t('n1', 'p1', 1, 'receive'), t('n2', 'p2', 1, 'receive')])).toBeNull();
+        // 同じ id の取引で商品が変わると、移動元の商品の在庫も変わる。移動元も確かめる（codex R3-1）
+        expect(TanaCalc.findStockOverflow([t('e1', 'p1', -1, 'use'), t('e2', 'p1', MAX + 1)], [t('e1', 'p2', 1, 'receive')]))
+            .toEqual({ productId: 'p1', stock: MAX + 1 });
+        expect(TanaCalc.findStockOverflow([t('e1', 'p1', 1, 'receive'), t('e2', 'p1', -MAX - 1)], [t('e1', 'p2', 1, 'receive')]))
+            .toEqual({ productId: 'p1', stock: -MAX - 1 });
     });
 
     test('UT-IMP-107: 商品の型・写真・名前・カテゴリを検証する', () => {
