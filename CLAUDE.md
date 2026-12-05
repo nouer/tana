@@ -24,6 +24,7 @@ tana/
 │   ├── e2e.workflow.test.js   # ワークフローE2Eテスト（Puppeteer）
 │   ├── e2e.helpers.js         # E2Eテストヘルパー
 │   ├── security.e2e.test.js   # セキュリティ・不具合修正のE2E（テストごとに新しいコンテキスト）
+│   ├── test-fixtures/         # テストの素材（改修前の sw.js など。配信しない）
 │   ├── vercel.json            # 本番（Vercel）の配信ヘッダーとテストファイルの転送
 │   ├── .vercelignore          # テスト類を本番の配信から外す
 │   ├── docs-images/           # ドキュメント用画像
@@ -51,6 +52,7 @@ tana/
 │   ├── generate-icons.sh      # SVG→PNGアイコン生成
 │   ├── generate_version.sh    # version.js 生成
 │   ├── test.sh                # 全テストの入口（段ごとに期限・CI もこれを使う）
+│   ├── test_isolation.sh      # test.sh を並行に2つ起こしてもプロジェクト・サブネットが重ならないかの検査（test.sh の1段目）
 │   └── md-to-html.py          # Markdown→HTMLコンバーター
 ├── tools/                     # 開発補助ツール
 │   ├── generate_sample_data.js  # サンプルデータ生成
@@ -103,6 +105,7 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
   - `tana-app-public` — ブラウザアクセス用（ホストの `TANA_PORT` にバインド）
   - `tana-test` — Puppeteer E2Eテスト実行環境
 - **Worktree 分離**: `build.sh`/`rebuild.sh` はディレクトリハッシュから `COMPOSE_PROJECT_NAME`・サブネット・固定IPを自動生成し、複数 worktree の同時起動が可能
+- **test.sh の分離**: `scripts/test.sh` はプロジェクト名をパスのハッシュ＋PID にし、サブネットは使われていないものをロックを取って予約する（`$TMPDIR/tana-test-subnets/`）。同じフォルダから並行して回しても、片付けは自分の環境だけを消す
 - **`build.sh` vs `rebuild.sh`**:
   - `build.sh` — `tana-app` + `tana-app-public` のビルド＆起動。version.js をローカルで生成
   - `rebuild.sh` — 既存コンテナ停止 → テストコンテナ含む全サービスを強制リビルド（テストコンテナはビルドのみ、起動は `tana-app` + `tana-app-public`）。version.js を Docker 内で生成。空きポート自動選択

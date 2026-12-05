@@ -763,18 +763,22 @@ FUNCTION applyCountCompletion(count, transactions, autoFill)
         systemQuantity = stockNow                // 完了時点の在庫に置き換える
         actualQuantity = counted ? item.actualQuantity : stockNow
         status = 'counted'
-    FOR EACH item IN items
-        diff = actualQuantity - systemQuantity
-        IF diff !== 0 THEN
-            txStore.add({ id, productId, transactionType: 'adjust', quantity: diff,
-                          date: 今日（完了した日）, lotNumber: '', expiryDate: '',
-                          notes: '棚卸調整 (ID: <count.id>)', countId: count.id, createdAt: now })
-        END IF
-    END FOR
+    adjustments = actualQuantity !== systemQuantity の品目ごとに
+                  { id, productId, transactionType: 'adjust', quantity: actualQuantity - systemQuantity,
+                    date: 今日（完了した日）, lotNumber: '', expiryDate: '',
+                    notes: '棚卸調整 (ID: <count.id>)', countId: count.id, createdAt: now }
     completed = { ...count, items, status: 'completed', completedAt: now }
+    // 書く前に、インポートと同じ規則で確かめる。通らなければ中止（何も書かない）
+    problem = validateCountCompletion(completed, adjustments)
+        // 同じ productId の品目が2つある / |systemQuantity| > MAX_STOCK /
+        // COUNT_SCHEMA・TRANSACTION_SCHEMA に合わない
+    IF problem THEN 中止（problem をトーストに出す）
+    adjustments を txStore.add
     countStore.put({ ...completed, varianceReport: buildVarianceReport(completed) })
 END FUNCTION
 ```
+
+在庫は ±`MAX_STOCK`（999999000）までに抑える（入出庫の記録と棚卸の開始で止める）。そのため調整の数量は ±(`MAX_STOCK` + 999999) に、数えずに完了した品目の実数は ±`MAX_STOCK` に収まり、どちらもインポートで受け付ける範囲である。
 
 調整の数量は完了時点の在庫との差なので、取引の日付も完了した日にする。棚卸の日の控えは `notes` と `countId`。
 トランザクションの中で中止したときは、調整取引も完了の記録も書かれない。
@@ -1130,6 +1134,10 @@ END FUNCTION
 | costPrice | 任意 | number | 有限、0〜999999999 | 原価は0以上の数値を入力してください |
 | minStock | 任意 | number | 整数、0〜999999 | 最小在庫数は0以上の数値を入力してください |
 | expiryAlertDays | 任意 | number | 整数、0〜3650（0 も有効） | 期限アラート日数は0以上の数値を入力してください |
+| nameKana | 任意 | string | <= 100文字 | ふりがなは100文字以内で入力してください |
+| unit / supplier / notes | 任意 | string | <= 20 / 100 / 1000 文字 | 単位は20文字以内で入力してください（ほかも同じ形） |
+
+文字数の上限はインポートの `PRODUCT_SCHEMA` と同じにしてある（画面で保存できた商品は必ず取り込める）。
 
 ---
 
@@ -1163,14 +1171,15 @@ FUNCTION validateTransaction(transaction)
         errors に追加: '取引種別が不正です（receive, use, sell, adjust, dispose）'
     END IF
 
-    // 数量: 必須、0以外の有限の数、安全な整数で |q| <= 999999、符号が種別に合う
+    // 数量: 必須、0以外の有限の数、安全な整数で |q| <= quantityLimit(種別)、符号が種別に合う
+    //   quantityLimit: adjust は MAX_ADJUST_QUANTITY（MAX_STOCK + MAX_QUANTITY）、ほかは MAX_QUANTITY(999999)
     q = transaction.quantity
     IF q が null OR undefined THEN
         errors に追加: '数量は必須です'
     ELSE IF typeof q !== 'number' OR 有限でない OR q === 0 THEN
         errors に追加: '数量は0以外の数値を入力してください'
-    ELSE IF NOT Number.isSafeInteger(q) OR |q| > MAX_QUANTITY(999999) THEN
-        errors に追加: '数量は999999以下の整数で入力してください'
+    ELSE IF NOT Number.isSafeInteger(q) OR |q| > quantityLimit(transactionType) THEN
+        errors に追加: '数量は' + quantityLimit(transactionType) + '以下の整数で入力してください'
     ELSE IF typeOk AND NOT quantitySignMatches(transactionType, q) THEN
         errors に追加: '数量の符号が取引種別に合いません'
     END IF

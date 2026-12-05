@@ -257,7 +257,7 @@ v1 の一意索引では、削除済み（`isActive=false`）の商品と同じ�
 | `id` | string | Yes | 主キー |
 | `productId` | string | Yes | 対象商品の `products.id` |
 | `transactionType` | string | Yes | 取引種別（後述） |
-| `quantity` | number | Yes | 符号つきの整数（絶対値 1〜999999）。符号は下表 |
+| `quantity` | number | Yes | 符号つきの整数。入庫・使用・販売・廃棄は絶対値 1〜999999、棚卸の調整（`adjust`）は在庫との差なので絶対値 1〜999999000+999999 まで。符号は下表 |
 | `date` | string | Yes | 取引日（`YYYY-MM-DD` 形式の実在する日付） |
 | `lotNumber` | string | No | ロット番号（50文字以内） |
 | `expiryDate` | string | No | 使用期限（`YYYY-MM-DD` 形式の実在する日付） |
@@ -316,8 +316,11 @@ v1 の一意索引では、削除済み（`isActive=false`）の商品と同じ�
 | `items[].productCode` | string | No | 商品コード（スナップショット） |
 | `items[].photo` | string | No | 商品写真（スナップショット。表示してよい写真だけ、無ければ空） |
 | `items[].unit` | string | No | 単位 |
-| `items[].systemQuantity` | number | Yes | システム上の在庫数。開始時点の在庫を入れ、完了時に**完了時点の在庫**で置き換える |
-| `items[].actualQuantity` | number/null | No | 実地棚卸数量（未カウントは `null`。整数 0〜999999） |
+| `items[].systemQuantity` | number | Yes | システム上の在庫数（整数 ±999999000）。開始時点の在庫を入れ、完了時に**完了時点の在庫**で置き換える |
+| `items[].actualQuantity` | number/null | No | 実地棚卸数量（未カウントは `null`。進行中は整数 0〜999999。完了した棚卸では、数えずに完了した品目に帳簿在庫が入るので整数 ±999999000） |
+
+1つの棚卸の `items` に同じ `productId` は2回入らない（入っていると、完了したときに調整を二重に書く）。
+在庫（取引の合計）は ±999999000（`MAX_STOCK`）までとし、超える記録・棚卸の開始・完了は止める。棚卸の記録とその書き出しを、インポートの範囲に収めるため。
 | `items[].status` | string | No | `uncounted` / `counted` |
 | `completedAt` | string | No | 完了日時（ISO 8601、完了時に設定） |
 | `createdAt` | string | Yes | 作成日時（ISO 8601） |
@@ -740,14 +743,14 @@ PWA としてインストール可能な条件:
 | `tana-test` | E2E テスト実行コンテナ（Puppeteer）。`shm_size: 1gb`・`/tmp` は tmpfs | なし（`tana-app` のヘルスチェック通過後に起動） |
 
 **ネットワーク**
-- ブリッジネットワーク `tana_net`（サブネット `172.33.0.0/24`）
+- ブリッジネットワーク `tana_net`（サブネット `172.33.0.0/24`）。`scripts/test.sh` は実行ごとにプロジェクト名（パスのハッシュ＋PID）とサブネット（`172.34.20〜219.0/24` から、使われていないものを予約して選ぶ）を変える。イメージ名は `TANA_IMAGE_PREFIX`（既定はプロジェクト名）で決め、test.sh は実行ごとに変えない
 - テストコンテナとアプリコンテナは同一ネットワーク内で通信
 
 **ヘルスチェック**: `tana-app` は `wget` で `http://127.0.0.1:80/` を取れるまで待つ（2秒間隔・10回）。`tana-test` は `depends_on` の `condition: service_healthy` で、配信が始まってから起動する。
 
 **Dockerfile.test**: `tzdata` を入れる（タイムゾーンを変えたユニットテストのため）。`package-lock.json` も写し、`npm ci` で依存の版を固定する。
 
-**本番配信**（Vercel）: `local_app/vercel.json` で、全パスにセキュリティヘッダー（7.2）を付け、`*.test.js`・`*.spec.js`・`e2e.helpers.js` への要求を `redirects` で `/` へ送る。テスト類はそもそも `local_app/.vercelignore` で配信物から外してあり、転送は外し損ねたときの保険。
+**本番配信**（Vercel）: `local_app/vercel.json` で、全パスにセキュリティヘッダー（7.2）を付け、`*.test.js`・`*.spec.js`・`e2e.helpers.js`・`test-fixtures/`（テストの素材。改修前の `sw.js` など）への要求を `redirects` で `/` へ送る。テスト類はそもそも `local_app/.vercelignore` で配信物から外してあり、転送は外し損ねたときの保険。
 
 ### 7.2 nginx 設定
 
