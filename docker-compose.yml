@@ -6,6 +6,13 @@ services:
     networks:
       tana_net:
         ipv4_address: "${TANA_APP_IP:-172.33.0.10}"
+    # E2E は配信が始まってから走らせる（起動直後の接続拒否で落ちない）
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
     volumes:
       - ./local_app:/usr/share/nginx/html:ro
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
@@ -37,8 +44,15 @@ services:
       - ./local_app:/app/local_app
       - ./tools:/app/tools
       - ./docs:/app/docs
+    # Chrome は /dev/shm を使う。既定の 64MB では大きなページで落ちることがある
+    shm_size: 1gb
+    # Chrome のプロファイル（puppeteer は /tmp に作る）をメモリに置く。
+    # ホストのディスクが混んでいると、プロファイルの作成で起動が数十秒〜止まることがある
+    tmpfs:
+      - /tmp:size=1g
     depends_on:
-      - tana-app
+      tana-app:
+        condition: service_healthy
 
 networks:
   tana_net:

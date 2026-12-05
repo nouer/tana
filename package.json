@@ -4,26 +4,36 @@
   "description": "Tana - 在庫管理アプリ (Inventory Manager)",
   "main": "local_app/script.js",
   "scripts": {
-    "test": "jest --forceExit"
+    "test": "jest --forceExit",
+    "test:unit": "jest --selectProjects unit",
+    "test:unit:tz": "TZ=America/Los_Angeles jest --selectProjects unit --coverage=false"
   },
   "jest": {
-    "testEnvironment": "jsdom",
+    "collectCoverage": true,
+    "coverageReporters": [
+      "text",
+      "lcov"
+    ],
+    "coverageDirectory": "coverage",
+    "collectCoverageFrom": [
+      "local_app/tana.calc.js"
+    ],
     "projects": [
       {
         "displayName": "unit",
         "testEnvironment": "jsdom",
-        "testMatch": ["**/tana.calc.test.js"],
-        "testPathIgnorePatterns": ["local_app/e2e.test.js"],
-        "collectCoverage": true,
-        "coverageReporters": ["text", "lcov"],
-        "coverageDirectory": "coverage",
-        "collectCoverageFrom": ["local_app/tana.calc.js"]
+        "testMatch": [
+          "**/tana.calc.test.js"
+        ]
       },
       {
         "displayName": "e2e",
         "testEnvironment": "node",
-        "testMatch": ["**/e2e.test.js", "**/e2e.workflow.test.js"],
-        "collectCoverage": false
+        "testMatch": [
+          "**/e2e.test.js",
+          "**/e2e.workflow.test.js",
+          "**/security.e2e.test.js"
+        ]
       }
     ]
   },
