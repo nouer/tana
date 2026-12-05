@@ -134,18 +134,22 @@
 
 ## 2. IndexedDB CRUD操作一覧
 
-データベース名: `TanaDB`、バージョン: `1`
+データベース名: `TanaDB`、バージョン: `2`
 
 ### 2.1 オブジェクトストア定義
 
 | ストア名 | keyPath | インデックス |
 |----------|---------|-------------|
-| products | id | productCode（unique）、janCode、name、nameKana、category、isActive |
+| products | id | productCode（一意でない）、janCode、name、nameKana、category、isActive |
 | stock_transactions | id | productId、transactionType、date、lotNumber、expiryDate |
 | inventory_counts | id | countDate、status |
 | app_settings | id | なし |
 
 ※ いずれのストアも `autoIncrement` は使用しない。IDはアプリケーション側で `generateId()` により明示的に生成する。
+
+**v2 への移行**: `onupgradeneeded` で `oldVersion < 2` のとき、`products` の `productCode` 索引を削除し、`unique: false` で作り直す。
+有効な商品どうしの重複は、保存のトランザクションの中で `productCode` 索引を `getAll` して確かめる（2.3 の `saveProduct`）。
+`onversionchange` では接続を閉じて再読み込みを促す。`onblocked` のときの表示は「別のタブを閉じてから再読み込みしてください」。
 
 ### 2.2 汎用CRUD操作
 
@@ -159,12 +163,23 @@
 | `dbDelete(storeName, id)` | 単一削除 | ストア名、ID | `Promise<void>` |
 | `dbClear(storeName)` | 全件削除 | ストア名 | `Promise<void>` |
 | `dbGetByIndex(storeName, indexName, value)` | インデックス検索 | ストア名、インデックス名、検索値 | `Promise<Array>` |
+| `runWriteTx(storeNames, enqueue)` | 読み書きトランザクション | ストア名（配列可）、`(tx, ctx) => 戻り値` | `Promise<*>`（`oncomplete` で解決。取り消したときはその Error で reject） |
+
+`dbAdd`・`dbUpdate`・`dbDelete`・`dbClear` も `runWriteTx` で書き、トランザクションの完了（`oncomplete`）を待って解決する。
+
+**runWriteTx の使い方**: 読み取り → 確認 → 書き込みを1つのトランザクションで行うときは、要求の `onsuccess` を `ctx.guard(fn)` で包む。
+`fn` の中で例外を投げるか `ctx.abort(err)` を呼んだ場合、トランザクションは取り消し（それまでの書き込みも消える）、Promise は `err` で reject。
+解決値は `ctx.result` に入れた値。
+
+**操作の排他**（`runExclusive`）: `runExclusive(key, fn, button)` は、同じ `key` の処理が走っている間の呼び出しを捨てる。
+`button` を渡せば、処理中はそのボタンも押せない。
+使う場面は、保存・棚卸の開始/確定/完了/中止・インポート。
 
 ### 2.3 商品操作
 
 | 関数名 | 処理内容 | 備考 |
 |--------|---------|------|
-| `saveProduct()` | 商品の新規登録または更新 | 新規時: `dbAdd`、`generateId()` でID生成、`createdAt`/`updatedAt` 設定。更新時: `dbUpdate`、`updatedAt` のみ更新 |
+| `saveProduct()` | 商品の新規登録または更新 | `runExclusive('save-product')` の中で `runWriteTx('products')` を1回開く。編集時はまず商品を読み、無いか `isActive === false` なら「この商品は削除されています」で中止。続けて `productCode` 索引で同じコードの商品を引き、自分以外の有効な商品があれば「その商品コードは既に使用されています」で中止（コードが空のときは調べない）。通れば新規は `add`（`generateId()`・`createdAt`/`updatedAt`）、更新は既存に上書きして `put`（`updatedAt` のみ更新） |
 | `deleteProduct(id)` | 商品の論理削除 | `isActive = false` に設定して `dbUpdate`。物理削除はしない |
 | `loadProducts()` | アクティブな商品一覧を取得・表示 | `dbGetAll('products')` → `isActive !== false` でフィルタ |
 
@@ -172,18 +187,23 @@
 
 | 関数名 | 処理内容 | 備考 |
 |--------|---------|------|
-| `saveTransaction(type)` | 取引記録の新規作成 | `generateId()` で明示的にIDを生成した後、`dbAdd('stock_transactions', ...)` で保存。use/sellの数量は負数に変換して保存 |
-| `loadTransactionHistory()` | 全取引履歴の取得・表示 | `dbGetAll('stock_transactions')` → 日付降順ソート。フィルター（日付範囲、商品、種別）適用可 |
+| `saveTransaction(type)` | 取引記録の新規作成 | `type` は `receive`/`use`/`sell` だけ。`runExclusive('save-tx-<type>')` の中で `readTransactionForm` → 在庫が負になるなら確認 → `addTransactionChecked` → `resetTransactionForm`。use/sellの数量は負数に変換して保存 |
+| `readTransactionForm(type)` | フォームを読み、保存する取引を作る | 数量は `parseQuantityInput`、単価は `parseAmountInput`。`validateTransaction` を通らなければ先頭のエラーを返す |
+| `addTransactionChecked(tx)` | 取引を書く | `runWriteTx(['products','stock_transactions'])` の中で商品を読み、無いか `isActive === false` なら「商品が見つかりません（削除された可能性があります）」で中止。有効なら `add` |
+| `resetTransactionForm(type)` | 保存後にフォームを空にする | `<type>-form` を `reset()` し、日付を今日に戻し、ロット番号・使用期限の欄を隠す |
+| `populateProductDropdowns()` | 入庫・使用・販売の商品の選択肢 | 毎回、有効な商品を名前順に並べて作り直す（`fillProductSelect`）。選んでいた商品が消えていれば未選択に戻す |
+| `loadTransactionHistory()` | 全取引履歴の取得・表示 | `dbGetAll('stock_transactions')` → 日付降順ソート。フィルター（日付範囲、商品、種別）適用可。商品フィルターの選択肢は毎回作り直す。描画の世代（`beginRender('history')`）が古ければ描かない |
 | `lookupByBarcode(code)` | JANコードで商品検索 | `dbGetByIndex('products', 'janCode', code)` → アクティブな商品のみ返却 |
 
 ### 2.5 棚卸操作
 
 | 関数名 | 処理内容 | 備考 |
 |--------|---------|------|
-| `startNewCount()` | 新規棚卸セッション作成 | 全アクティブ商品をアイテムとして登録。status: `in_progress` |
-| `confirmNumpad()` | 実数入力の確定 | 該当アイテムの `actualQuantity` と `status = 'counted'` を更新 |
-| `completeCount()` | 棚卸完了処理 | まず「棚卸を完了しますか？差異がある商品は自動調整されます。」の確認ダイアログを表示。続いて未カウント品目がある場合は理論在庫の自動補完を提案する確認ダイアログを表示。差異のある商品に `adjust` 取引を自動生成。status: `completed` に更新 |
-| `cancelCount()` | 棚卸中止 | `dbDelete` で棚卸レコードを物理削除 |
+| `startNewCount()` | 新規棚卸セッション作成 | 全アクティブ商品をアイテムとして登録（写真は `isSafePhotoDataUrl` を通るものだけ写す）。status: `in_progress`。`runWriteTx` の中で `status` 索引の `in_progress` を数え、1件以上なら「進行中の棚卸があります」で中止 |
+| `confirmNumpad()` | 実数入力の確定 | 空は `'0'` として `parseQuantityInput(…, {allowZero: true})`。`runWriteTx` の中で棚卸を読み、`in_progress` でない、または同じ位置の品目の `productId` がテンキーを開いたときと違えば中止。通れば該当アイテムの `actualQuantity` と `status = 'counted'` を更新した新しい棚卸を `put` |
+| `completeCount()` | 棚卸完了処理 | `runExclusive('complete-count')` の中で、まず「棚卸を完了しますか？差異がある商品は自動調整されます。」の確認ダイアログを表示。棚卸を読み直し、進行中でなければ中止。未カウント品目がある場合は「現在の在庫数で棚卸しますか？」を確認。続けて `runWriteTx(['inventory_counts','stock_transactions'])` の中で棚卸を再度読み直し、全取引を読んで `applyCountCompletion` を呼ぶ |
+| `applyCountCompletion(...)` | 完了の書き込み（トランザクション内） | `buildStockMap` で完了時点の在庫を求め、各品目の `systemQuantity` をそれに置き換える。未カウントは完了時点の在庫で埋める。差異のある品目に `adjust` 取引（`countId`・備考「棚卸調整 (ID: …)」・ロット/期限は空）を `add`。棚卸を `completed`・`completedAt`・`varianceReport` 付きで `put` |
+| `cancelCount()` | 棚卸中止 | `runWriteTx` の中で棚卸を読み、`in_progress` なら `delete`（物理削除）。違えば「この棚卸は既に完了または中止されています」 |
 
 ### 2.6 設定操作
 
@@ -209,10 +229,11 @@
 | category | `"consumable"` または `"retail"` のいずれか | 「カテゴリは「consumable」または「retail」を指定してください」 |
 | janCode | 空OK（null/undefined/空文字は有効）。値がある場合はJAN-8またはJAN-13形式、チェックデジット検証 | 「JANコードが不正です」 |
 | nameKana | 空OK。値がある場合はひらがな（U+3040〜U+309F）＋英数字(0-9, a-zA-Z)＋長音符（U+30FC）＋中黒（U+30FB）＋ハイフン＋スペースのみ | 「ふりがなに使用できない文字が含まれています」 |
-| defaultPrice | 空OK。値がある場合は0以上の数値 | 「販売価格は0以上の数値を入力してください」 |
-| costPrice | 空OK。値がある場合は0以上の数値 | 「原価は0以上の数値を入力してください」 |
-| minStock | 空OK。値がある場合は0以上の数値 | 「最小在庫数は0以上の数値を入力してください」 |
-| expiryAlertDays | 空OK。値がある場合は0以上の数値 | 「期限アラート日数は0以上の数値を入力してください」 |
+| productCode | 空OK。値がある場合は50文字以内 | 「商品コードは50文字以内で入力してください」 |
+| defaultPrice | 空OK。値がある場合は有限の数で 0〜999999999（真偽値は不可） | 「販売価格は0以上の数値を入力してください」 |
+| costPrice | 空OK。値がある場合は有限の数で 0〜999999999 | 「原価は0以上の数値を入力してください」 |
+| minStock | 空OK。値がある場合は整数で 0〜999999 | 「最小在庫数は0以上の数値を入力してください」 |
+| expiryAlertDays | 空OK。値がある場合は整数で 0〜3650（0 も有効） | 「期限アラート日数は0以上の数値を入力してください」 |
 
 正規表現パターン（nameKana）: `/^[\u3040-\u309F\u30FC\s0-9a-zA-Z\u30FB\-]+$/`
 
@@ -224,8 +245,13 @@
 |-----------|--------|----------------|
 | productId | 必須（falsy値不可） | 「商品IDは必須です」 |
 | transactionType | `receive`、`use`、`sell`、`adjust`、`dispose` のいずれか | 「取引種別が不正です（receive, use, sell, adjust, dispose）」 |
-| quantity | 必須（null/undefined不可）、0以外の数値 | 「数量は必須です」「数量は0以外の数値を入力してください」 |
-| date | 必須、YYYY-MM-DD形式（正規表現: `/^\d{4}-\d{2}-\d{2}$/`） | 「日付は必須です」「日付はYYYY-MM-DD形式で入力してください」 |
+| quantity | 必須（null/undefined不可）、number 型の0以外の有限の数 | 「数量は必須です」「数量は0以外の数値を入力してください」 |
+| quantity | 安全な整数で絶対値 999999 以下 | 「数量は999999以下の整数で入力してください」 |
+| quantity | 符号が種別に合う（receive は正、use/sell/dispose は負、adjust は0以外） | 「数量の符号が取引種別に合いません」 |
+| date | 必須、YYYY-MM-DD形式（正規表現: `/^\d{4}-\d{2}-\d{2}$/`）で実在する日付 | 「日付は必須です」「日付はYYYY-MM-DD形式で入力してください」「日付が存在しません」 |
+| expiryDate | 空OK。値がある場合は実在する日付 | 「使用期限は実在する日付をYYYY-MM-DD形式で入力してください」 |
+| lotNumber | 空OK。値がある場合は50文字以内 | 「ロット番号は50文字以内で入力してください」 |
+| unitCost | 空OK。値がある場合は number 型で 0〜999999999 | 「単価は0以上の数値を入力してください」 |
 | notes | 空OK。値がある場合は1000文字以内 | 「備考は1000文字以内で入力してください」 |
 
 ### 3.3 JANコード検証（validateJanCode）
@@ -254,17 +280,28 @@
 
 ### 3.4 インポートデータ検証（validateImportData）
 
-`tana.calc.js` の純粋関数。引数: `data` オブジェクト。戻り値: `{ valid: boolean, errors: string[] }`
+`tana.calc.js` の純粋関数。引数: `data` オブジェクト、`options.existingProductIds`（DB にある商品の id の配列）。
+戻り値: 失敗は `{ valid: false, errors: string[] }`（先頭5件まで）、成功は `{ valid: true, errors: [], counts, data }`。
+`data` は既知の項目だけを写した新しいオブジェクトで、書き込みにはこれだけを使う。
+アルゴリズムとスキーマの全体は `algorithm_logic.md` の 5.4 にある。
 
-| チェック項目 | 条件 | エラーメッセージ |
+| チェック項目 | 条件 | エラーメッセージ（例） |
 |------------|------|----------------|
-| data自体 | null/undefined/falsyでないこと | 「インポートデータが空です」 |
+| ファイルの大きさ | 50MB 以下。`importFromFile` が `file.text()` の前に `checkImportFileSize(file.size)` で確かめる | 「ファイルが大きすぎます（上限 50MB）」 |
+| data自体 | null/undefined でないこと | 「インポートデータが空です」 |
+| data自体 | プレーンなオブジェクトであること | 「データ形式が不正です」 |
 | appName | `=== "tana"` であること | 「appNameが"tana"ではありません」 |
-| products | 配列であること | 「productsが配列ではありません」 |
+| products / stock_transactions / inventory_counts | 配列であること | 「productsが配列ではありません」 |
+| 件数 | 商品 10000・取引 200000・棚卸 1000 以下 | 「stock_transactionsが200000件を超えています」 |
 | products[N].id | 各要素にidプロパティがあること | 「products[N]にidがありません」 |
-| stock_transactions | 配列であること | 「stock_transactionsが配列ではありません」 |
-| inventory_counts | 配列であること | 「inventory_countsが配列ではありません」 |
-| settings | null/undefinedの場合はスキップ。それ以外はオブジェクト型（配列またはオブジェクト）であること | 「settingsはオブジェクトまたは配列である必要があります」 |
+| id 類 | `/^[A-Za-z0-9_-]{1,64}$/` | 「products[N].id: 半角英数字・ハイフン・下線の1〜64文字ではありません」 |
+| 各項目 | 型・長さ・範囲・実在する日付・日時の形・列挙値・写真（`isSafePhotoDataUrl`）・JAN | 「products[N].photo: 画像（data:image の png/jpeg/webp/gif）ではありません」 |
+| id の重複 | 同じ配列の中で重複しない | 「products[N].id: 同じファイルの中で重複しています」 |
+| 商品コードの重複 | 有効な商品どうしで重複しない | 「products[N].productCode: 同じファイルの中で重複しています」 |
+| 取引の符号 | `quantitySignMatches` | 「stock_transactions[N].quantity: 符号が取引種別に合いません」 |
+| 取引の参照先 | `productId` がファイルの商品か `existingProductIds` にある | 「stock_transactions[N].productId: ファイルにも既存のデータにも無い商品を指しています」 |
+| 進行中の棚卸 | 2件目以降は不可 | 「inventory_counts[N].status: 進行中の棚卸は1件までです」 |
+| settings | オブジェクトまたは配列（`[{id, value}]`）。`business_info`・`clinic_info`・`inventory_settings`・`notification_enabled` だけを形まで照合し、他のキーは読み飛ばす | 「settings.notification_enabled: 真偽値ではありません」 |
 
 ### 3.5 UI操作バリデーション
 
@@ -273,11 +310,20 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | 操作 | 条件 | エラーメッセージ | 表示方法 |
 |------|------|----------------|----------|
 | 取引保存時の商品選択 | productIdが空 | 「商品を選択してください」 | トースト（error） |
-| 取引保存時の数量入力 | NaN または 0以下 | 「数量を正しく入力してください」 | トースト（error） |
-| テンキー確定時 | NaN または 負数 | 「正しい数量を入力してください」 | トースト（error） |
-| 商品コード重複 | IndexedDB ConstraintError | 「その商品コードは既に使用されています」 | トースト（error） |
+| 取引保存時の数量入力 | `/^\d+$/` に合わない（`1.9`・`1e3`・負・空）、または 0 | 「数量は1以上の整数で入力してください」 | トースト（error） |
+| 取引保存時の数量入力 | 999999 を超える | 「数量は999999以下で入力してください」 | トースト（error） |
+| 取引保存時の単価入力 | 空でなく `/^\d+$/` に合わない | 「単価は0以上の整数（円）で入力してください」 | トースト（error） |
+| 取引保存時の単価入力 | 999999999 を超える | 「単価は999999999円以下で入力してください」 | トースト（error） |
+| 取引保存時の商品 | 確認の間に別のタブで削除された | 「商品が見つかりません（削除された可能性があります）」 | トースト（error） |
+| テンキー確定時 | 入力値が 999999 を超える（6桁までしか打てないので通常は起きない） | 「数量は999999以下で入力してください」 | トースト（error） |
+| テンキー確定時 | 棚卸が完了・中止された、品目が変わった | 「この棚卸は完了または中止されています」「棚卸の品目が変わっています。開き直してください」 | トースト（error） |
+| 商品の数値欄 | 空でなく `/^\d+$/` に合わない、または上限超過 | 「<項目名>は0〜<上限>の整数で入力してください」 | トースト（error） |
+| 商品コード重複 | 保存のトランザクションで、自分以外の有効な商品が同じコード（空のコードは対象外） | 「その商品コードは既に使用されています」 | トースト（error） |
+| 編集中の商品の削除 | 保存のトランザクションで、商品が無いか `isActive === false` | 「この商品は削除されています」 | トースト（error） |
+| 棚卸の開始 | 進行中の棚卸がある | 「進行中の棚卸があります」 | トースト（error） |
 | 棚卸完了の初回確認 | 「棚卸を完了」ボタン押下時（常時） | 「棚卸を完了しますか？差異がある商品は自動調整されます。」 | 確認ダイアログ（OK→続行、キャンセル→中断） |
-| 棚卸完了時の未カウント | 初回確認後、`status !== 'counted'` の商品が存在 | 「未カウントの商品が N 件あります。\n理論在庫数で棚卸しますか？」 | 確認ダイアログ（OK→理論在庫で自動補完、キャンセル→中断） |
+| 棚卸完了時の未カウント | 初回確認後、`status !== 'counted'` の商品が存在 | 「未カウントの商品が N 件あります。\n現在の在庫数で棚卸しますか？」 | 確認ダイアログ（OK→完了時点の在庫で自動補完、キャンセル→中断） |
+| 棚卸完了・中止の二重実行 | 棚卸が既に `in_progress` でない | 「この棚卸は既に完了または中止されています」 | トースト（error） |
 | use/sell時の在庫マイナス | 現在庫 + 数量 < 0 | 「在庫がマイナスになります（現在: N）。続行しますか？」 | 確認ダイアログ |
 
 ---
@@ -299,17 +345,17 @@ script.js 内のUI操作時に行われる追加バリデーション:
 
 | フィールドID | ラベル | type | 必須 | 備考 |
 |-------------|--------|------|------|------|
-| product-code | 商品コード | text | - | 新規時は自動生成（`P` + タイムスタンプ下8桁）、編集時は読み取り専用 |
+| product-code | 商品コード | text | - | 新規時は全商品（削除済みを含む）のコードから `generateProductCode` で `P-NNNN` の最大値＋1 を入れる。P-9999 を超えるときは空欄のまま「商品コードが上限（P-9999）に達しました。商品コードを入力してください」をトースト。編集時は読み取り専用 |
 | product-name | 商品名 | text | required | 1〜100文字 |
 | product-name-kana | 商品名（ふりがな） | text | - | ひらがなのみ |
 | product-jan-code | JANコード | text | - | JAN-8/JAN-13形式 |
 | product-category | カテゴリ | select | required | 選択肢: 消耗品（consumable）、物販（retail） |
 | product-unit | 単位 | text | - | placeholder: 「例: 個、本、箱」。デフォルト: 「個」 |
-| product-default-price | 販売価格 | number | - | min=0、step=1 |
-| product-cost-price | 仕入価格 | number | - | min=0、step=1 |
+| product-default-price | 販売価格 | number | - | min=0、step=1。整数 0〜999999999（空は 0） |
+| product-cost-price | 仕入価格 | number | - | min=0、step=1。整数 0〜999999999（空は 0） |
 | product-track-expiry | 使用期限を管理する | checkbox | - | チェック時に期限アラート日数フィールドを表示 |
-| product-expiry-alert-days | 期限アラート日数 | number | - | min=1、デフォルト: 30。`product-track-expiry` チェック時のみ表示 |
-| product-min-stock | 最低在庫数 | number | - | min=0、step=1、デフォルト: 0 |
+| product-expiry-alert-days | 期限アラート日数 | number | - | HTML の属性は min=0・max=3650。新規時の初期値は在庫設定の期限アラート日数。空で保存すると在庫設定の日数。自前の日数を持たない商品（新規を含む）は、欄が開いたときの値のまま保存すると日数を書き込まず、在庫設定の日数に従い続ける。`product-track-expiry` チェック時のみ表示 |
+| product-min-stock | 最低在庫数 | number | - | min=0、step=1、デフォルト: 0。整数 0〜999999 |
 | product-supplier | 仕入先 | text | - | - |
 | product-notes | 備考 | textarea | - | rows=3 |
 
@@ -319,7 +365,8 @@ script.js 内のUI操作時に行われる追加バリデーション:
 |------|------|
 | ファイル入力 | `<input type="file" accept="image/*" capture="environment">` |
 | 圧縮処理 | Canvas API使用。最大幅: 400px、JPEG品質: 0.6 |
-| プレビュー | `<img>` 要素で圧縮後の画像を表示 |
+| 画像以外 | MIME タイプが `image/` で始まらなければ「画像ファイルを選んでください」。読み込めない画像は「画像を読み込めませんでした」 |
+| プレビュー | `<img>` 要素で圧縮後の画像を表示。`setImagePhoto` が `isSafePhotoDataUrl` を通る値だけを `img.src` のプロパティで入れ、通らなければ `hidden` にする |
 | 削除ボタン | 「写真を削除」テキストボタン。プレビューとデータをクリア |
 | 保存形式 | base64文字列（data:image/jpeg;base64,...） |
 
@@ -328,8 +375,9 @@ script.js 内のUI操作時に行われる追加バリデーション:
 - チェックON: `expiry-alert-days-group` を表示、チェックOFF: 非表示
 
 **保存・読み込み:**
-- `saveProduct()` は `expiryAlertDays` を含む全フィールドを商品データとして保存する
-- 編集時の `openProductForm(product)` では `expiryAlertDays` の値をフォームに復元し、`trackExpiry` の状態に応じて `expiry-alert-days-group` の表示を制御する
+- `saveProduct()` は `readProductForm()` で全フィールドを読み、数値欄は `readIntField` で整数に直してから `validateProduct` に渡す
+- 編集時の `openProductForm(productId)` は商品を読み、0 も値として各欄に入れる（`|| ''` で 0 を空にしない）。期限アラート日数は `resolveExpiryAlertDays(product, 在庫設定の日数)` を入れるので、保存済みの 0 は 0 のまま、未設定なら在庫設定の日数になる。`trackExpiry` の状態に応じて `expiry-alert-days-group` の表示を制御する
+- 読み込みが終わる前に別の商品を開き直したときは、古い結果をフォームに入れない
 
 **ボタン:**
 - 「保存」ボタン: `primary-btn` クラス → `saveProduct()` 実行
@@ -342,6 +390,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | 要素ID | `product-detail-overlay` |
 | タイトル | 「商品詳細」 |
 | アニメーション | 右からスライドイン |
+| 削除済みの商品 | 開かない。履歴・レポートの「(削除された商品)」の行を押すと「削除された商品です」と出す（編集・削除のボタンが付いた画面を出さない） |
 
 **表示内容:**
 
@@ -373,7 +422,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | 在庫 <= 0 | stock-out | 危険色（`var(--danger)` / `#dc2626`） |
 
 **ボタン:**
-- 「編集」: `primary-btn` → 商品フォームオーバーレイを開く
+- 「編集」: `primary-btn` → 商品フォームオーバーレイを開く（`detailProductId` の商品。ボタンは起動時に1回だけ結び付け、インラインのイベント属性は使わない）
 - 「削除」: `danger-btn` → 確認ダイアログ後に論理削除（`isActive = false`）
 - 「閉じる」: `secondary-btn` → オーバーレイを閉じる
 
@@ -403,24 +452,34 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | receive-product | 商品 | select | required | アクティブ商品一覧。名前順ソート |
 | receive-quantity | 数量 | number | required | min=1、step=1 |
 | receive-date | 入庫日 | date | required | デフォルト: 今日 |
-| receive-unit-cost | 仕入単価 | number | - | min=0、step=1 |
+| receive-unit-cost | 仕入単価 | number | - | min=0、step=1。空なら `null`。整数 0〜999999999 |
 | receive-lot-number | ロット番号 | text | - | 商品の `trackExpiry` が true の場合のみ表示 |
 | receive-expiry-date | 使用期限 | date | - | 商品の `trackExpiry` が true の場合のみ表示 |
 | receive-notes | 備考 | textarea | - | rows=2 |
 
 - 「バーコードスキャン」ボタン: スキャナーを開き、読み取ったJANコードの商品をドロップダウンで自動選択
+- フォームの要素: `<form id="receive-form">`
 - 「入庫を保存」ボタン: 数量は正数のまま保存（`transactionType: 'receive'`）
+- 数量は `/^\d+$/` の整数で 1〜999999。`1.9`・`1e3`・上限超過は丸めずにエラー
+
+**保存の共通処理**（入庫・使用・販売）:
+1. `runExclusive('save-tx-<type>', …, 保存ボタン)` で連打を捨て、処理中はボタンを無効にする
+2. `readTransactionForm` で取引を作る（`id`・`createdAt` もここで付ける）
+3. 数量が負なら、その商品の取引から在庫を数え、負になるなら確認ダイアログ
+4. `addTransactionChecked` で、商品がまだ有効かを同じトランザクションで確かめてから `add`
+5. 成功したらトースト「<商品名> の<種別>を記録しました」を出し、`resetTransactionForm` でフォームを空にする
 
 ### 5.3 使用フォーム（subtab-use）
 
 | フィールドID | ラベル | type | 必須 | 備考 |
 |-------------|--------|------|------|------|
 | use-product | 商品 | select | required | アクティブ商品一覧 |
-| use-quantity | 数量 | number | required | min=1、step=1 |
+| use-quantity | 数量 | number | required | min=1、step=1。整数 1〜999999 |
 | use-date | 使用日 | date | required | デフォルト: 今日 |
 | use-notes | 備考 | textarea | - | rows=2 |
 
-- 数量は負数に変換して保存（`quantity = -Math.abs(quantity)`）
+- フォームの要素: `<form id="use-form">`
+- 数量は負数に変換して保存（`OUTGOING_TYPES` に含まれる種別は `-値`）
 - 在庫がマイナスになる場合は確認ダイアログを表示
 
 ### 5.4 販売フォーム（subtab-sell）
@@ -428,11 +487,12 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | フィールドID | ラベル | type | 必須 | 備考 |
 |-------------|--------|------|------|------|
 | sell-product | 商品 | select | required | アクティブ商品一覧 |
-| sell-quantity | 数量 | number | required | min=1、step=1 |
+| sell-quantity | 数量 | number | required | min=1、step=1。整数 1〜999999 |
 | sell-date | 販売日 | date | required | デフォルト: 今日 |
 | sell-notes | 備考 | textarea | - | rows=2 |
 
-- 数量は負数に変換して保存（`quantity = -Math.abs(quantity)`）
+- フォームの要素: `<form id="sell-form">`
+- 数量は負数に変換して保存（`OUTGOING_TYPES` に含まれる種別は `-値`）
 - 在庫がマイナスになる場合は確認ダイアログを表示
 
 ### 5.5 履歴サブタブ（subtab-history）
@@ -443,11 +503,13 @@ script.js 内のUI操作時に行われる追加バリデーション:
 |-------------|--------|------|------|
 | history-date-from | 開始日 | date | 日付範囲の下限 |
 | history-date-to | 終了日 | date | 日付範囲の上限 |
-| history-product-filter | 商品 | select | 「すべて」+全アクティブ商品 |
+| history-product-filter | 商品 | select | 「全商品」+全アクティブ商品。表示のたびに作り直す |
 | history-type-filter | 種別 | select | すべて/入庫/使用/販売 |
 
 - 取引は日付降順、同日の場合は `createdAt` 降順でソート
 - 各取引アイテムは左ボーダーで種別を色分け表示
+- 数量は `quantityOf` で読み、正なら `+`、負なら `-` を付けて絶対値を表示する（保存された符号をそのまま見せる）
+- 商品名・日付・ロット・期限・備考は `escapeHtml` を通す。行の `data-product-id` のクリックで商品詳細を開く
 
 ---
 
@@ -482,6 +544,11 @@ script.js 内のUI操作時に行われる追加バリデーション:
 3. スキャン音再生（`playScanSound()` — `scanSoundEnabled` 設定が true の場合のみ再生。Web Audio API、1000Hz、0.1秒間）
 4. コールバック関数を実行
 5. スキャナーを停止・閉じる
+
+**起動と停止:**
+- `openScanner` は呼ぶたびに世代（`scannerGeneration`）を1つ進め、`closeScanner` も世代を進める
+- `facingMode` などの制約つきで起動し、失敗したら制約なしで1回だけやり直す。ただしカメラの許可が拒否された（`NotAllowedError` など）ときはやり直さず、「カメラの使用が許可されていません」を表示する
+- 起動を待つ間に閉じられた（世代が変わった）ときは、起動が終わった時点で `stop()` してカメラを止める
 
 **スキャン結果の分岐（商品タブFABからの場合）:**
 - 商品が見つかった場合: 商品詳細オーバーレイを表示
@@ -518,7 +585,8 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | 差異 | actualQuantity - systemQuantity（差異がある行は `variance-diff` クラス） |
 
 **操作:**
-- 棚卸履歴の各アイテム（`.count-history-item`）をクリックでオーバーレイを表示
+- 棚卸履歴の各アイテム（`.count-history-item`、`data-action="show-count-history"`・`data-count-id`）をクリックでオーバーレイを表示
+- 数量は `num()` で数に直し、商品名・日付は `escapeHtml` を通してから表に入れる
 - `cursor: pointer` + ホバーエフェクト（`var(--primary-bg)` 背景）
 - 閉じるボタン（`#close-count-history-detail`）でオーバーレイを閉じる
 
@@ -553,10 +621,14 @@ script.js 内のUI操作時に行われる追加バリデーション:
 
 | ボタン | data-numpad | 動作 |
 |--------|-------------|------|
-| 0〜9 | `"0"`〜`"9"` | 数値を追加（先頭0は置換） |
+| 0〜9 | `"0"`〜`"9"` | 数値を追加（先頭0は置換）。6桁（`NUMPAD_MAX_DIGITS`）を超える入力は無視 |
 | C | `"C"` | 入力値をクリア |
 | ← | `"backspace"` | 末尾1文字を削除 |
-| 確定 | `"confirm"` | `confirmNumpad()` 実行 |
+| 確定 | `"confirm"` | `confirmNumpad()` 実行。空なら 0 として保存 |
+
+- `numpadInput(value)` が受け付けるのは、1文字の数字・`"C"`（`"clear"`）・`"backspace"` だけ。それ以外（確定ボタンの値など）は無視し、入力値に混ぜない
+- テンキーは棚卸の品目（`data-action="open-numpad"`・`data-index`）のクリックで開く。開くときに棚卸を読み、`in_progress` でなければ開かない。開いた品目の `productId` を `numpadProductId` に控え、確定時に照合する
+- 写真は `setImagePhoto` で入れ、表示してよい写真が無ければ `hidden` にする
 
 - 各ボタンサイズ: `min-height: 60px`（モバイル: 52px）
 - 「C」ボタン: 赤色テキスト（`var(--danger)` / `#dc2626`）
@@ -613,15 +685,19 @@ script.js 内のUI操作時に行われる追加バリデーション:
 
 | フィールドID | ラベル | type | 備考 |
 |-------------|--------|------|------|
-| default-expiry-alert-days | 使用期限アラート日数（デフォルト） | number | min=1、初期値: 30 |
+| setting-low-stock-threshold | 在庫不足アラート閾値（デフォルト） | number | min=0、初期値: 0。整数 0〜999999 |
+| default-expiry-alert-days | 使用期限アラート日数（デフォルト） | number | HTML の属性は min=0・max=3650、初期値: 30。値は整数 0〜3650 を受け付ける。空で保存すると 30 |
 | scan-sound-enabled | スキャン時に音を鳴らす | checkbox | デフォルト: true |
 | default-transaction-type | デフォルトの取引種別 | select | 入庫/使用/販売。デフォルト: 入庫（receive） |
 
 - 保存先: `app_settings` ストア、キー: `inventory_settings`
 - 「在庫管理設定を保存」ボタンで一括保存
 - `saveInventorySettings()` は `scan-sound-enabled`、`default-transaction-type` を含む全フィールドを `inventory_settings` に保存し、モジュールレベル変数（`scanSoundEnabled`、`defaultTransactionType`）も同時に更新する
-- アプリ起動時に `initAppSettings()` が呼ばれ、`inventory_settings` から `scanSoundEnabled`・`defaultTransactionType` をモジュールレベル変数に読み込む。設定未保存の場合はデフォルト値（`scanSoundEnabled: true`、`defaultTransactionType: 'receive'`）を使用する
-- 設定タブ表示時にも `inventory_settings` から各フォームフィールドの値を復元する
+- 保存前に `normalizeInventorySettings` で正規化する
+- アプリ起動時に `initAppSettings()` が呼ばれ、`applyInventorySettings()` が `inventory_settings` を `normalizeInventorySettings` で正規化して、`scanSoundEnabled`・`defaultTransactionType`・`defaultExpiryAlertDays` をモジュールレベル変数に読み込む。設定未保存・壊れた値の場合はデフォルト値（`lowStockThreshold: 0`、`expiryWarningDays: 30`、`scanSoundEnabled: true`、`defaultTransactionType: 'receive'`）を使用する
+- `defaultExpiryAlertDays` は、ダッシュボードの期限アラート・使用期限レポート・新規商品の初期値・商品編集で日数が未設定のときに使う
+- 設定タブ表示時にも `inventory_settings` から各フォームフィールドの値を復元する。事業者情報など保存が無い項目は空欄・既定値に戻す（全データ削除の後に前の値を残さない）
+- インポート・サンプル読み込み・全データ削除の後にも `initAppSettings()`（全削除では `applyInventorySettings(null)`）で変数を読み直す
 
 ### 9.3 お知らせ
 
@@ -658,12 +734,14 @@ script.js 内のUI操作時に行われる追加バリデーション:
   "inventory_counts": [...],
   "settings": {
     "business_info": {...},
-    "inventory_settings": {...}
+    "inventory_settings": {...},
+    "notification_enabled": true
   }
 }
 ```
 
 - settings はオブジェクト形式（キー: 設定名、値: 設定値）
+- 書き出すキーは `business_info`・`inventory_settings`・`notification_enabled`（インポートで受け付けるキーと同じ）。値が `null` のキーは書かない
 - エクスポート後、`last_export_time` 設定を更新
 
 #### インポート
@@ -672,10 +750,17 @@ script.js 内のUI操作時に行われる追加バリデーション:
 |------|------|
 | UI | `<label>` でボタン風表示、内部に `<input type="file">` を非表示で内包 |
 | トリガー | ファイル選択時（`change` イベント）に自動実行 |
-| バリデーション | `validateImportData()` による構造検証 |
+| 排他 | `runExclusive('import')`。終わったらファイル入力を空に戻す |
+| 大きさ | `checkImportFileSize(file.size)` を `file.text()` の前に確かめる（50MB） |
+| バリデーション | `validateImportData(raw, { existingProductIds })` による全件・全項目の検証（3.4）。エラーは先頭5件をトースト |
 | 確認 | インポート件数（商品・取引・棚卸・設定）を表示して確認ダイアログ |
-| マージ方式 | 同一IDのデータは上書き（`dbUpdate`） |
-| settings互換 | オブジェクト形式（新）と配列形式（旧）の両方に対応 |
+| 書き込み | `writeImportTx(result.data)`。4ストアの `runWriteTx` を1つ開き、既存の商品と棚卸を `getAll` してから `applyImport` を呼ぶ |
+| 確かめ直し | 取引の `productId` が書き込む商品か既存の商品にあるか。進行中の棚卸が既存（上書きされないもの）とファイルで合わせて1件以下か。満たさなければ取り消して何も書かず、「インポートエラー: …」を表示 |
+| 商品コードの振り直し | 既存の有効な商品（ファイルで上書きされないもの）と同じコードを持つ、ファイルの有効な商品は、既存とファイルの全コードの `P-NNNN` 最大値＋1 から順に振り直す。P-9999 を超えるなら取り消す。完了トーストに件数と先頭3件の「旧→新」を添える |
+| マージ方式 | 同一IDのデータは上書き（`put`） |
+| 棚卸 | 完了した棚卸は `buildVarianceReport` で `varianceReport` を作り直して `put` |
+| settings互換 | オブジェクト形式（新）と配列形式（旧）の両方に対応。決まった4キー以外は書かない |
+| 後処理 | `initAppSettings()` で設定を読み直し、今のタブを描き直す |
 
 #### 全データ削除
 
@@ -684,7 +769,8 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | ボタン | 「すべてのデータを削除」（`danger-btn btn-sm`） |
 | 確認1 | 「全てのデータを削除しますか？この操作は取り消せません。」 |
 | 確認2 | テキスト入力で「削除」と入力を要求 |
-| 処理 | 4つの全ストア（products、stock_transactions、inventory_counts、app_settings）を `dbClear` |
+| 処理 | `runWriteTx` を1つ開き、4つの全ストア（products、stock_transactions、inventory_counts、app_settings）を `clear` し、同じトランザクションで `app_settings` に `{ id: 'app_initialized', value: true }` を書く |
+| 後処理 | `activeCountId` を空にし、`applyInventorySettings(null)` で設定の変数を既定値に戻し、ダッシュボードへ切り替える |
 
 #### サンプルデータ投入
 
@@ -692,16 +778,20 @@ script.js 内のUI操作時に行われる追加バリデーション:
 |------|------|
 | ボタン | 「サンプルデータを読み込む」（`secondary-btn`） |
 | データソース | `sample_data.json`（fetch API で取得） |
+| 取得 | `fetch('sample_data.json', { cache: 'no-store' })` |
+| 検証 | `validateImportData` を通す。通らなければ「サンプルデータの読み込みに失敗しました」 |
 | 確認 | 「サンプルデータをインポートします。既存データとマージされ、重複するIDは自動的にスキップされます。」 |
-| マージ方式 | 重複IDはスキップ、新規のみ追加 |
+| マージ方式 | 重複IDはスキップ、新規のみ追加。設定はまだ無いキーだけ書く。書き込みは `writeImportTx(…, { skipExisting: true })` |
 | トースト | カウント付き（例: 「インポート完了: 商品15件、取引20件、棚卸3件」） |
 
 #### 初回サンプルデータ自動ロード
 
 | 項目 | 仕様 |
 |------|------|
-| トリガー | アプリ起動時に `products` ストアが空の場合 |
-| 処理 | `autoLoadSampleData()` で `sample_data.json` を自動読み込み |
+| トリガー | アプリ起動時に `app_settings` の `app_initialized` が `true` でなく、かつ `products` ストアが空の場合 |
+| 処理 | `autoLoadSampleData()` で `sample_data.json` を読み、検証して、`writeImportTx(…, { skipExisting: true, markInitialized: true })` で書く。サンプルと `app_initialized` の印は同じトランザクションで書く |
+| 印だけ書く場合 | `app_initialized` が無く、商品が1件以上あるとき（以前の版から使っている端末）は、サンプルを入れずに印だけ書く |
+| 全削除の後 | 印が残っているので、再読み込みしてもサンプルを入れない |
 | マージ方式 | 重複IDはスキップ |
 | トースト | info トースト（×ボタンで閉じるまで表示）: 「サンプルデータを読み込みました。ご自身のデータで始める場合は、設定タブの「全データ削除」からリセットできます。」 |
 
@@ -737,7 +827,13 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | productCode | 部分一致（大小文字区別なし） |
 | janCode | 部分一致（大小文字区別なし） |
 
-検索ロジック: 各フィールドを `toLowerCase()` して `indexOf(query) !== -1` で判定。いずれかのフィールドがマッチすれば表示。
+検索ロジック: 各フィールドを `toLowerCase()` して `indexOf(query) !== -1` で判定。いずれかのフィールドがマッチすれば表示。文字列でないフィールドは空として扱う。
+
+**描画の世代**: `loadProducts()` は `beginRender('products')` で世代を取り、DB の読み込みが終わった時点で最新の世代でなければ描かない。
+検索を素早く打ち替えたとき、先に始まって後から終わった描画が、最後の条件の一覧を上書きしないためである。
+同じ仕組みを、ダッシュボード・取引履歴・棚卸・各レポート・設定画面の描画でも使う。
+
+**描画の安全化**: 商品カードは値をすべて `escapeHtml` し、写真は `<img data-photo-key>` の枠だけを描いてから `fillPhotos` でプロパティとして入れる（表示してよい写真でなければ枠を置き換える）。
 
 ### 10.2 カテゴリフィルター
 
@@ -761,7 +857,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 
 | フィルター | 動作 |
 |-----------|------|
-| 開始日 | `tx.date >= dateFrom` |
+| 開始日 | `tx.date >= dateFrom`（`date` が文字列でない取引は空として比べる） |
 | 終了日 | `tx.date <= dateTo` |
 | 商品 | `tx.productId === productFilter` |
 | 種別 | `tx.transactionType === typeFilter` |
@@ -781,14 +877,29 @@ script.js 内のUI操作時に行われる追加バリデーション:
 |-------------|--------|------|
 | report-history-date-from | 開始日 | date |
 | report-history-date-to | 終了日 | date |
-| report-history-product | 商品 | select |
+| report-history-product | 商品 | select（「すべて」＋有効な商品。表示のたびに作り直す） |
 | report-history-type | 種別 | select |
 
 **棚卸差異レポート:**
 
 | フィールドID | ラベル | 備考 |
 |-------------|--------|------|
-| variance-session-select | 棚卸セッション | 完了済み棚卸セッション一覧（日付降順） |
+| variance-session-select | 棚卸セッション | 完了済み棚卸セッション一覧（日付降順）。表示のたびに作り直し、選んでいた棚卸が無くなっていれば未選択に戻す |
+
+**使用期限レポートの表示**（`loadExpiryReport`）:
+
+| 項目 | 仕様 |
+|------|------|
+| データ | `buildExpiryReport(取引, 有効な商品, new Date(), defaultExpiryAlertDays)` |
+| 列 | 商品名、ロット番号、使用期限、残日数（「N 日」）、状態 |
+| 状態の表示名 | `expired`: 期限切れ / `warning`: 注意 / `normal`: 正常（知らない値は `normal` として扱う） |
+| 行のクラス | `<tr class="expiry-row-<状態> clickable-row">`。`expiry-row-expired` は危険色、`expiry-row-warning` は警告色の背景 |
+| 状態のバッジ | `<span class="expiry-<状態>-badge">` |
+| 空のとき | 「期限管理データがありません」 |
+
+`.expiry-*`（バッジの見た目。`inline-block`）を `tr` に付けると行が崩れるので、行には `expiry-row-*` を使う。
+
+**在庫一覧レポートの在庫金額順**: 商品ごとの取引で `calculateStockValue`（在庫数 × 入庫の加重平均単価）を求めて降順に並べる。使用・販売は負数で保存されているので、合計した在庫数がそのまま使える。
 
 ---
 

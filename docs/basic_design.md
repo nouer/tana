@@ -54,7 +54,7 @@
 
 | ファイル | 役割 | 制約 |
 |----------|------|------|
-| `script.js` | UI 操作、DOM 操作、IndexedDB CRUD、イベントハンドラ、タブ切替、オーバーレイ制御 | tana.calc.js の関数を `window.TanaCalc.*` 経由で呼び出す |
+| `script.js` | UI 操作、DOM 操作、IndexedDB CRUD、イベントハンドラ、タブ切替、オーバーレイ制御 | tana.calc.js の関数を `window.TanaCalc.*` 経由で呼び出す。HTML に値を入れるときは `escapeHtml` か数値化を通す。インラインのイベント属性を書かない |
 | `tana.calc.js` | 純粋計算関数（在庫計算、バリデーション、フォーマット、検索・ソート・フィルタ、レポート生成） | DOM 操作禁止、IndexedDB 操作禁止。Node.js / ブラウザ両対応 |
 | `version.js` | バージョン情報（`window.APP_INFO`） | ビルドスクリプトで自動生成 |
 | `sw.js` | Service Worker（キャッシュ管理、オフライン対応） | 独立スコープ |
@@ -77,7 +77,12 @@ tana/
 │   ├── manual.html               # マニュアル（MD から自動生成）
 │   ├── promotion.html            # 紹介ページ（MD から自動生成）
 │   ├── sample_data.json          # サンプルデータ
+│   ├── vercel.json               # Vercel 配信設定（セキュリティヘッダー・テスト用ファイルの転送）
+│   ├── .vercelignore             # テスト類を配信物から外す
 │   ├── e2e.test.js               # E2E テスト（Puppeteer）
+│   ├── e2e.workflow.test.js      # ワークフロー E2E テスト（Puppeteer）
+│   ├── security.e2e.test.js      # セキュリティ・不具合修正の E2E テスト（Puppeteer）
+│   ├── e2e.helpers.js            # E2E テストの共通処理
 │   ├── tana.calc.test.js         # ユニットテスト（Jest）
 │   ├── icons/                    # PWA アイコン
 │   │   ├── icon.svg              # マスター SVG
@@ -99,6 +104,7 @@ tana/
 │   ├── manual.md                   # マニュアル（HTML 生成元）
 │   └── promotion.md                # 紹介ページ（HTML 生成元）
 ├── scripts/                      # ビルド・ユーティリティスクリプト
+│   ├── test.sh                   # 全テストの入口（段ごとの期限付き。CI も使う）
 │   ├── build.sh                  # Docker ビルド＆起動
 │   ├── rebuild.sh                # 強制リビルド
 │   ├── build-docs.sh             # ドキュメント HTML 生成
@@ -108,12 +114,15 @@ tana/
 ├── tools/                        # 開発ツール
 │   ├── generate_sample_data.js   # サンプルデータ生成
 │   └── take_screenshots.js       # スクリーンショット撮影（Puppeteer）
+├── .github/workflows/
+│   └── test.yml                  # CI（push・pull request で scripts/test.sh を実行）
 ├── nginx/
-│   └── default.conf              # nginx 設定（JS/CSS キャッシュ無効化）
+│   └── default.conf              # nginx 設定（セキュリティヘッダー、テスト用ファイルの 404、JS/CSS キャッシュ無効化）
 ├── docker-compose.yml            # Docker Compose 定義（3 サービス）
 ├── Dockerfile                    # アプリ用（nginx:alpine）
 ├── Dockerfile.test               # テスト用（Puppeteer）
-├── package.json                  # npm 設定（テスト依存）
+├── package.json                  # npm 設定（テスト依存・jest の unit/e2e プロジェクト）
+├── package-lock.json             # 依存の版の固定（テスト用イメージは npm ci で入れる）
 ├── README.md                     # プロジェクト概要
 └── CLAUDE.md                     # AI 開発ガイドライン
 ```
@@ -127,7 +136,7 @@ tana/
 | 項目 | 値 |
 |------|-----|
 | データベース名 | `TanaDB` |
-| バージョン | `1` |
+| バージョン | `2` |
 | オブジェクトストア数 | 4 |
 
 | オブジェクトストア | 主キー | 説明 |
@@ -143,7 +152,7 @@ tana/
 
 | インデックス名 | 対象フィールド | ユニーク |
 |---------------|---------------|---------|
-| `productCode` | `productCode` | Yes |
+| `productCode` | `productCode` | No（v2 で一意をやめた） |
 | `janCode` | `janCode` | No |
 | `name` | `name` | No |
 | `nameKana` | `nameKana` | No |
@@ -166,6 +175,13 @@ tana/
 |---------------|---------------|---------|
 | `countDate` | `countDate` | No |
 | `status` | `status` | No |
+
+**v1 から v2 への移行**（`onupgradeneeded`、`oldVersion < 2`）
+
+`products` の `productCode` 索引を削除し、一意でない索引として作り直す。
+v1 の一意索引では、削除済み（`isActive=false`）の商品と同じコードで新しい商品を登録できなかったためである。
+有効な商品どうしのコードの重複は、保存のトランザクションの中で索引を引いて確かめる（4.5 商品タブ）。
+別のタブが新しい版で DB を開いたときは、古い側が接続を閉じ、再読み込みを促すトーストを出す。
 
 **app_settings**
 
@@ -201,18 +217,18 @@ tana/
 | フィールド | 型 | 必須 | 説明 |
 |-----------|-----|------|------|
 | `id` | string | Yes | 主キー（`Date.now().toString(36)` + ランダム文字列で生成） |
-| `productCode` | string | Yes | 商品コード（`P-NNNN` 形式、自動採番、一意） |
+| `productCode` | string | Yes | 商品コード（既定は `P-NNNN` 形式で自動採番。50文字以内。有効な商品どうしで一意） |
 | `name` | string | Yes | 商品名（1〜100文字） |
 | `nameKana` | string | No | 商品名ふりがな（ひらがなのみ） |
 | `category` | string | Yes | カテゴリ（`consumable`: 消耗品 / `retail`: 物販） |
 | `janCode` | string | No | JANコード（JAN-8 または JAN-13、チェックディジット検証） |
 | `unit` | string | No | 単位（例: 個、本、箱） |
-| `defaultPrice` | number | No | 販売価格（0以上） |
-| `costPrice` | number | No | 仕入価格（0以上） |
-| `photo` | string/null | No | 写真データ（圧縮 base64 文字列） |
+| `defaultPrice` | number | No | 販売価格（0〜999999999） |
+| `costPrice` | number | No | 仕入価格（0〜999999999） |
+| `photo` | string/null | No | 写真データ（圧縮 base64 文字列）。`isSafePhotoDataUrl` を通るものだけを表示する |
 | `trackExpiry` | boolean | No | 使用期限管理の有効/無効 |
-| `expiryAlertDays` | number | No | 期限アラートを表示する残日数（デフォルト 30） |
-| `minStock` | number | No | 最低在庫数（0以上。下回ると在庫不足アラート表示） |
+| `expiryAlertDays` | number | No | 期限アラートを表示する残日数（整数 0〜3650、0 も有効）。新規登録時の初期値は在庫設定の日数。値が無ければ在庫設定の日数、それも無ければ 30 を使う |
+| `minStock` | number | No | 最低在庫数（整数 0〜999999。下回ると在庫不足アラート表示） |
 | `supplier` | string | No | 仕入先 |
 | `notes` | string | No | 備考 |
 | `isActive` | boolean | No | 有効フラグ（論理削除用） |
@@ -241,23 +257,28 @@ tana/
 | `id` | string | Yes | 主キー |
 | `productId` | string | Yes | 対象商品の `products.id` |
 | `transactionType` | string | Yes | 取引種別（後述） |
-| `quantity` | number | Yes | 数量（0以外の数値） |
-| `date` | string | Yes | 取引日（`YYYY-MM-DD` 形式） |
-| `lotNumber` | string | No | ロット番号 |
-| `expiryDate` | string | No | 使用期限（`YYYY-MM-DD` 形式） |
-| `unitCost` | number | No | 仕入単価 |
+| `quantity` | number | Yes | 符号つきの整数（絶対値 1〜999999）。符号は下表 |
+| `date` | string | Yes | 取引日（`YYYY-MM-DD` 形式の実在する日付） |
+| `lotNumber` | string | No | ロット番号（50文字以内） |
+| `expiryDate` | string | No | 使用期限（`YYYY-MM-DD` 形式の実在する日付） |
+| `unitCost` | number/null | No | 仕入単価（整数 0〜999999999。未入力は `null`） |
 | `notes` | string | No | 備考（最大 1000 文字） |
-| `createdAt` | string | Yes | 作成日時（ISO 8601） |
+| `countId` | string | No | 棚卸調整のとき、元の棚卸の `id` |
+| `createdAt` | string | Yes | 作成日時（ISO 8601）。同じ日付の取引を処理する順に使う |
 
 **transactionType の種別と在庫への影響**
 
-| 種別 | 日本語名 | 在庫計算 | 発生条件 |
-|------|---------|---------|---------|
-| `receive` | 入庫 | `+quantity` | ユーザーが入庫フォームから登録 |
-| `use` | 使用 | `-quantity` | ユーザーが使用フォームから登録 |
-| `sell` | 販売 | `-quantity` | ユーザーが販売フォームから登録 |
-| `adjust` | 棚卸調整 | `+quantity`（符号付き） | 棚卸完了時に自動生成（差異がある場合） |
-| `dispose` | 廃棄 | `-quantity` | ユーザーが廃棄操作を実行 |
+| 種別 | 日本語名 | 保存する数量 | 発生条件 |
+|------|---------|------------|---------|
+| `receive` | 入庫 | 正（例: `10`） | ユーザーが入庫フォームから登録 |
+| `use` | 使用 | 負（例: `-3`） | ユーザーが使用フォームから登録（入力した正の数を反転して保存） |
+| `sell` | 販売 | 負（例: `-2`） | ユーザーが販売フォームから登録（入力した正の数を反転して保存） |
+| `adjust` | 棚卸調整 | 正または負 | 棚卸完了時に自動生成（完了時点の在庫と実数に差がある場合） |
+| `dispose` | 廃棄 | 負（例: `-1`） | 入出庫フォームからは登録しない。インポート・サンプルのデータに含まれる取引として扱う |
+
+在庫数は数量の単純な合計（`calculateCurrentStock`）で、種別ごとに加減を切り替えない。
+数量が数でない取引と、上の5種別以外の取引は 0 として数える。
+符号が種別に合わない取引は、保存（`validateTransaction`）でもインポート（`validateImportData`）でも拒否する。
 
 #### inventory_counts（棚卸記録）
 
@@ -270,12 +291,17 @@ tana/
     {
       "productId": "prod_hari_001",
       "productName": "マッサージオイル",
+      "productCode": "P-0001",
+      "photo": "",
+      "unit": "本",
       "systemQuantity": 10,
-      "actualQuantity": 9
+      "actualQuantity": 9,
+      "status": "counted"
     }
   ],
   "completedAt": "2026-03-01T15:00:00.000Z",
-  "createdAt": "2026-03-01T14:00:00.000Z"
+  "createdAt": "2026-03-01T14:00:00.000Z",
+  "varianceReport": { "countDate": "2026-03-01", "status": "completed", "items": [ ... ], "summary": { ... } }
 }
 ```
 
@@ -287,10 +313,17 @@ tana/
 | `items` | array | Yes | 棚卸項目の配列 |
 | `items[].productId` | string | Yes | 対象商品の `products.id` |
 | `items[].productName` | string | Yes | 商品名（スナップショット） |
-| `items[].systemQuantity` | number | Yes | システム上の在庫数（棚卸開始時点） |
-| `items[].actualQuantity` | number/null | No | 実地棚卸数量（未カウントは `null`） |
+| `items[].productCode` | string | No | 商品コード（スナップショット） |
+| `items[].photo` | string | No | 商品写真（スナップショット。表示してよい写真だけ、無ければ空） |
+| `items[].unit` | string | No | 単位 |
+| `items[].systemQuantity` | number | Yes | システム上の在庫数。開始時点の在庫を入れ、完了時に**完了時点の在庫**で置き換える |
+| `items[].actualQuantity` | number/null | No | 実地棚卸数量（未カウントは `null`。整数 0〜999999） |
+| `items[].status` | string | No | `uncounted` / `counted` |
 | `completedAt` | string | No | 完了日時（ISO 8601、完了時に設定） |
 | `createdAt` | string | Yes | 作成日時（ISO 8601） |
+| `varianceReport` | object | No | 完了時に `buildVarianceReport` で作る差異レポート（インポート時は作り直す） |
+
+進行中（`in_progress`）の棚卸は全体で1件までとする。
 
 #### app_settings（設定）
 
@@ -314,11 +347,12 @@ tana/
 | キー | 値の型 | 説明 |
 |------|-------|------|
 | `business_info` | object | 事業者情報（店舗名、担当者名、郵便番号、住所、電話番号）。レガシーの `clinic_info` は読み込み時に `business_info` へ自動マイグレーションされる |
-| `inventory_settings` | object | 在庫管理設定（期限アラート日数、スキャン音、デフォルト取引種別） |
+| `inventory_settings` | object | 在庫管理設定（`lowStockThreshold`・`expiryWarningDays`・`scanSoundEnabled`・`defaultTransactionType`）。読むたびに `normalizeInventorySettings` で正規化する |
 | `notification_enabled` | boolean | 通知の有効/無効 |
 | `notification_hash` | string | 通知コンテンツの SHA-256 ハッシュ（既読判定用） |
 | `notification_content` | string | 通知コンテンツのキャッシュ |
 | `last_export_time` | string | 最終エクスポート日時（ISO 8601） |
+| `app_initialized` | boolean | 初回起動を済ませた印。サンプルの自動読み込みと全データ削除のときに、同じトランザクションで書く |
 
 ### 3.4 エクスポート/インポートデータ形式
 
@@ -326,22 +360,53 @@ tana/
 
 ```json
 {
+  "exportedAt": "2026-03-01T15:00:00.000Z",
   "appName": "tana",
   "version": "1.0.0",
-  "exportDate": "2026-03-01T15:00:00.000Z",
   "products": [ ... ],
   "stock_transactions": [ ... ],
   "inventory_counts": [ ... ],
-  "settings": { ... }
+  "settings": {
+    "business_info": { ... },
+    "inventory_settings": { ... },
+    "notification_enabled": true
+  }
 }
 ```
 
-インポート時のバリデーション:
-- `appName` が `"tana"` であること
-- `products` が配列であり、各要素に `id` が存在すること
-- `stock_transactions` が配列であること
-- `inventory_counts` が配列であること
-- `settings` がオブジェクトであること（存在する場合）
+エクスポートする設定は `business_info`・`inventory_settings`・`notification_enabled` の3つ（保存が無いキーは書かない）。
+
+**インポートの処理**
+
+| 段 | 処理 | 担当 |
+|----|------|------|
+| 1 | ファイルが 50MB 以下か（`file.text()` の前） | `checkImportFileSize` |
+| 2 | `JSON.parse` | `importFromFile` |
+| 3 | 全件・全項目の検証。既知の項目だけを写した新しいデータを作る | `validateImportData`（`existingProductIds` に DB の商品 id を渡す） |
+| 4 | 件数を示して確認 | `showConfirm` |
+| 5 | 1つのトランザクションで書く。中で既存の商品・棚卸を読み直して確かめ直す | `writeImportTx` / `applyImport` |
+
+段3で拒否する条件:
+- `appName` が `"tana"` でない、3つの配列のどれかが配列でない
+- 件数が上限（商品 10000・取引 200000・棚卸 1000）を超える
+- id が `/^[A-Za-z0-9_-]{1,64}$/` に合わない、ファイルの中で id が重複する
+- 有効な商品どうしで商品コードが重複する
+- 項目の型・長さ・範囲・日付・列挙値が合わない
+- 取引の数量の符号が種別に合わない、取引の `productId` がファイルにも既存にも無い
+- 進行中の棚卸が2件以上ある
+- 設定の `business_info`・`clinic_info`・`inventory_settings`・`notification_enabled` の値の形が合わない（ほかのキーは読み飛ばす）
+
+エラーは先頭5件までをトーストで示す。
+
+段5で取り消す（何も書かない）条件:
+- 取引の `productId` の商品が、書き込む商品にも DB にも無い（確認ダイアログの間に別のタブで消された場合を含む）
+- 進行中の棚卸が、DB（上書きされないもの）とファイルを合わせて2件以上になる
+
+段5で直して取り込むもの:
+- 既存の有効な商品（上書きされないもの）と商品コードが重なる、ファイルの有効な商品は、`P-NNNN` の最大値＋1 から振り直す。件数と「旧→新」をトーストで知らせる
+- 完了した棚卸の `varianceReport` は計算し直す
+
+同じ `id` のデータは上書き（マージ）する。
 
 ---
 
@@ -458,9 +523,9 @@ tana/
 | セクション | 要素 | 説明 |
 |-----------|------|------|
 | 在庫不足アラート | カード + バッジ | 最低在庫数を下回る商品を一覧表示 |
-| 使用期限アラート | カード + バッジ | 期限切れ / 期限間近の商品を一覧表示 |
+| 使用期限アラート | カード + バッジ | 期限切れ（`expired`）/ 期限が近い（`warning`）ロットを一覧表示。FEFO で割り当てた後の残量が正のロットだけ。商品にアラート日数が無ければ在庫設定の日数を使う |
 | 最近の入出庫 | カード | 直近の入出庫履歴を表示 |
-| 概要 | サマリーカード | 登録商品数、総在庫数 |
+| 概要 | サマリーカード | 登録商品数、総在庫数（どちらも有効な商品だけを数える） |
 | バックアップ | カード | 最終エクスポートからの経過日数、リマインダー表示 |
 | クイックアクション | ボタン群 | スキャンして入庫 / スキャンして使用 / 棚卸を開始 |
 
@@ -470,8 +535,9 @@ tana/
 |------|------|
 | 検索バー | テキスト入力。商品名・カナ・JANコードで検索 |
 | カテゴリフィルタ | セレクトボックス（すべて / 消耗品 / 物販） |
-| 商品追加ボタン | 商品登録オーバーレイを開く |
-| 商品カード一覧 | 写真サムネイル、商品名、カテゴリ、在庫数、仕入先を表示 |
+| 商品追加ボタン | 商品登録オーバーレイを開く。商品コードは `P-NNNN` の最大値＋1、期限アラート日数は在庫設定の値を初期値にする |
+| 商品カード一覧 | 写真サムネイル、商品名、カテゴリ、在庫数、仕入先を表示。カードは `data-action="show-product"` |
+| 保存 | 1つのトランザクションで、有効な商品どうしの商品コードの重複と、編集中の商品がまだ有効かを確かめてから書く。処理中は保存ボタンを押せない |
 | バーコードスキャン FAB | フローティングアクションボタン |
 
 #### 設定タブ
@@ -479,11 +545,43 @@ tana/
 | セクション | 設定項目 |
 |-----------|---------|
 | クリニック・サロン情報 | 店舗名、オーナー名、郵便番号、住所、電話番号 |
-| 在庫管理設定 | 使用期限アラート日数（デフォルト）、スキャン時の音、デフォルト取引種別 |
-| データ管理 | エクスポート（JSON）、インポート（JSON）、全データ削除 |
+| 在庫管理設定 | 在庫不足アラート閾値、使用期限アラート日数（デフォルト）、スキャン時の音、デフォルト取引種別。壊れた値は `normalizeInventorySettings` で既定値に戻す |
+| データ管理 | エクスポート（JSON）、インポート（JSON）、全データ削除（4ストアを空にするのと同じトランザクションで `app_initialized` を書く） |
 | サンプルデータ | テスト用サンプルデータの読み込み |
 | 通知設定 | 通知の有効/無効 |
 | アプリ情報 | バージョン、ビルド日時、アップデート確認ボタン、ユーザーマニュアルボタン |
+
+設定画面を開くたびに、保存されている値で各欄を埋め直す。保存が無い項目は空欄・既定値に戻す。
+
+#### 入出庫タブ
+
+| 要素 | 説明 |
+|------|------|
+| 入庫・使用・販売フォーム | `id` は `receive-form`・`use-form`・`sell-form`。数量は整数 1〜999999、単価は空なら `null`（整数 0〜999999999） |
+| 商品の選択肢 | タブを開くたびに有効な商品から作り直す |
+| 保存 | 商品がまだ有効かを書き込みと同じトランザクションで確かめる。処理中は保存ボタンを押せない。保存後はフォームを空にする |
+| 履歴 | 商品フィルターの選択肢を表示のたびに作り直す |
+
+#### 棚卸タブ
+
+| 要素 | 説明 |
+|------|------|
+| 開始 | 進行中の棚卸が無いことをトランザクションの中で確かめてから作る |
+| 品目 | `data-action="open-numpad"` と `data-index` で、テンキーを開く |
+| テンキー | 数字・C・backspace だけを受け付ける。最大6桁。空で確定すると 0 |
+| 完了・中止 | `data-action="complete-count"` / `"cancel-count"`。完了は 読み直し → 完了時点の在庫を計算 → 調整取引 → 完了の記録 を1トランザクションで行う |
+| 履歴 | `data-action="show-count-history"` と `data-count-id` |
+
+#### レポートタブ
+
+| 要素 | 説明 |
+|------|------|
+| 在庫一覧 | 在庫金額順の並べ替えは `calculateStockValue`（在庫数 × 入庫の加重平均単価） |
+| 入出庫履歴 | 商品フィルターの選択肢を表示のたびに作り直す |
+| 使用期限 | 状態は `normal` / `warning` / `expired`。行は `expiry-row-*`、バッジは `expiry-*-badge` |
+| 棚卸差異 | 完了した棚卸を選んで表示 |
+
+行の `data-product-id` をクリックすると商品詳細を開く（ダッシュボード・履歴も同じ）。
 
 ---
 
@@ -531,11 +629,13 @@ tana/
 **キャッシュ戦略: Cache First**
 
 1. `install` イベント: 事前キャッシュ対象アセットをすべてダウンロードしてキャッシュに格納。完了後 `skipWaiting()` を呼び出す
-2. `activate` イベント: 現在のキャッシュ名以外の古いキャッシュを全削除。`clients.claim()` で即座に制御を取得する
+2. `activate` イベント: 名前が `tana-` で始まり、現在のキャッシュ名でないキャッシュだけを削除する（同じオリジンの他のキャッシュには触らない）。`clients.claim()` で即座に制御を取得する
 3. `fetch` イベント: GET リクエストのみをインターセプトし、以下の順序で応答する
-   - キャッシュにヒットすればキャッシュから応答
-   - キャッシュにない場合はネットワークからフェッチし、成功すればキャッシュに追加して応答
-   - ネットワークも失敗した場合、ドキュメントリクエストなら `/index.html` をフォールバック
+   - キャッシュしてよい要求（`isCacheable`）かを先に見る。同じオリジンで、クエリが無く、`/notify.html`・`/sample_data.json` でないものだけがキャッシュの対象
+   - 対象外の要求はキャッシュを読まず、書かない。ただし同じオリジンの画面遷移（`?tab=` 付きなど）は、ネットワークに失敗したら `/index.html` のキャッシュを返す
+   - 対象の要求は、キャッシュにヒットすればキャッシュから応答
+   - キャッシュにない場合はネットワークからフェッチし、状態 200 で `type` が `basic` の応答だけをキャッシュに追加して応答（保存が終わるまで `event.waitUntil` で待つ）
+   - ネットワークも失敗した場合、ドキュメントリクエストなら `/index.html` をフォールバック。それ以外は `Response.error()`
 4. `message` イベント: `SKIP_WAITING` メッセージを受信すると `skipWaiting()` を実行
 
 **事前キャッシュ対象**
@@ -555,7 +655,12 @@ tana/
 /icons/apple-touch-icon.png
 /icons/favicon-32.png
 /icons/favicon-16.png
+/manual.html
+/promotion.html
+/usecases_showcase.html
 ```
+
+`/notify.html` は事前キャッシュから外した。お知らせの確認（`?_t=` 付き）のたびにキャッシュが増え続けていたためである。
 
 **キャッシュ名の命名規則**
 
@@ -632,11 +737,17 @@ PWA としてインストール可能な条件:
 |---------|------|----------|
 | `tana-app` | テスト・E2E 用アプリサーバー。ホストへポート公開しない | なし（内部ネットワーク `172.33.0.10`） |
 | `tana-app-public` | ブラウザアクセス用アプリサーバー | `${TANA_PORT:-8088}:80` |
-| `tana-test` | E2E テスト実行コンテナ（Puppeteer） | なし（`tana-app` に依存） |
+| `tana-test` | E2E テスト実行コンテナ（Puppeteer）。`shm_size: 1gb`・`/tmp` は tmpfs | なし（`tana-app` のヘルスチェック通過後に起動） |
 
 **ネットワーク**
 - ブリッジネットワーク `tana_net`（サブネット `172.33.0.0/24`）
 - テストコンテナとアプリコンテナは同一ネットワーク内で通信
+
+**ヘルスチェック**: `tana-app` は `wget` で `http://127.0.0.1:80/` を取れるまで待つ（2秒間隔・10回）。`tana-test` は `depends_on` の `condition: service_healthy` で、配信が始まってから起動する。
+
+**Dockerfile.test**: `tzdata` を入れる（タイムゾーンを変えたユニットテストのため）。`package-lock.json` も写し、`npm ci` で依存の版を固定する。
+
+**本番配信**（Vercel）: `local_app/vercel.json` で、全パスにセキュリティヘッダー（7.2）を付け、`*.test.js`・`*.spec.js`・`e2e.helpers.js` への要求を `redirects` で `/` へ送る。テスト類はそもそも `local_app/.vercelignore` で配信物から外してあり、転送は外し損ねたときの保険。
 
 ### 7.2 nginx 設定
 
@@ -645,11 +756,24 @@ PWA としてインストール可能な条件:
 | ドキュメントルート | `/usr/share/nginx/html` |
 | JS/CSS キャッシュ | `Cache-Control: no-cache, must-revalidate`（開発中のブラウザキャッシュ問題を防止） |
 | 文字エンコーディング | `charset utf-8` |
+| セキュリティヘッダー | 下表の5つを `always` で付ける。`location` に `add_header` を書くと `server` の分を引き継がないので、JS/CSS の `location` にも同じ値を書く |
+| テスト用ファイル | `*.test.js`・`*.spec.js`・`/e2e.helpers.js` は 404 |
+
+**セキュリティヘッダー**（`local_app/vercel.json` と同じ値。E2E の SEC-004 が一致を確かめる）
+
+| ヘッダー | 値 |
+|---------|-----|
+| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `no-referrer` |
+| `X-Frame-Options` | `DENY` |
+| `Permissions-Policy` | `camera=(self), microphone=(), geolocation=()` |
 
 ### 7.3 ビルドコマンド
 
 | コマンド | 説明 |
 |---------|------|
+| `bash scripts/test.sh` | 全テスト（テスト用イメージのビルド → America/Los_Angeles でのユニット → ユニット＋E2E）。段ごとに `TEST_TIMEOUT_SEC`（既定 900 秒）の期限 |
 | `bash scripts/build.sh` | Docker イメージビルド＆コンテナ起動（ポート 8088） |
 | `bash scripts/rebuild.sh` | 強制リビルド（キャッシュなし） |
 | `bash scripts/generate_version.sh` | `version.js` を生成（バージョン + ビルド日時） |
@@ -715,20 +839,34 @@ font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
 
 ### 9.1 XSS 対策
 
-ユーザー入力値を HTML に出力する際は、必ず `escapeHtml()` 関数でエスケープする。
+画面に描く値は、DB の値もインポートした値も信用しない。
 
-```javascript
-// & < > " ' をエスケープ
-escapeHtml(str)
-```
+| 対策 | 内容 |
+|------|------|
+| エスケープ | 文字列は `escapeHtml()`（`& < > " '` の5文字）を通してから HTML に入れる |
+| 数値化 | 数として出す値は `num()`（有限の数でなければ 0）を通す。文字列を HTML に混ぜない |
+| インラインのイベント属性の禁止 | `onclick` などを書かない。一覧の操作は `data-action`（`show-product` / `show-count-history` / `open-numpad` / `complete-count` / `cancel-count`）と `data-product-id` を、`document` の1つのクリック処理（`initActionDelegation`）で拾う |
+| 写真 | `isSafePhotoDataUrl()`（`data:image/png\|jpeg\|webp\|gif;base64,…`、2MB 以下）を通った値だけを、`img.src` のプロパティで入れる。HTML 文字列に埋め込まない |
+| 画面名 | タブ名・サブタブ名は許可リスト（`TAB_NAMES`・`SUB_TAB_NAMES`）にあるものだけ受け付ける |
+| CSP | `script-src 'self'` でインラインのスクリプトを止める（7.2） |
 
 ### 9.2 データ保護
 
 - すべてのデータはブラウザ内の IndexedDB に保存される（外部送信なし）
 - エクスポートファイルはユーザーのローカルファイルシステムにダウンロードされる
-- インポート時はデータ構造のバリデーションを実施する
+- インポート時は全件・全項目を検証し、既知の項目だけを写して書く（3.4）。未知のキーや `__proto__` は取り込まない
+- 読み取り → 確認 → 書き込みが要る操作（商品の保存、入出庫の保存、棚卸の開始・確定・完了・中止、インポート、全削除）は、1つの読み書きトランザクション（`runWriteTx`）の中で確かめてから書く。確かめた結果が不可なら取り消し、何も書かない
+- 保存ボタンは `runExclusive` で処理中は押せなくし、連打で二重に書かない
 
 ### 9.3 写真データ
 
 - カメラ撮影またはファイル選択で取得した画像を `<canvas>` で圧縮し、base64 文字列として IndexedDB に保存する
+- MIME タイプが `image/` で始まらないファイルは受け付けない
 - 外部サーバーへのアップロードは行わない
+
+### 9.4 描画の順序
+
+一覧の描画は、DB の読み込みを待つ間に次の描画が始まることがある。
+一覧ごとに描画の世代（`beginRender`）を持ち、読み込みが終わった時点で自分が最新でなければ描画しない。
+後から終わった古い描画の結果で、新しい条件の一覧を上書きしないためである。
+`[hidden]` は CSS で `display: none !important` とし、`display` を指定した要素でも hidden なら表示しない。

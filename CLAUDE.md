@@ -23,6 +23,9 @@ tana/
 │   ├── e2e.test.js            # E2Eテスト（Puppeteer）
 │   ├── e2e.workflow.test.js   # ワークフローE2Eテスト（Puppeteer）
 │   ├── e2e.helpers.js         # E2Eテストヘルパー
+│   ├── security.e2e.test.js   # セキュリティ・不具合修正のE2E（テストごとに新しいコンテキスト）
+│   ├── vercel.json            # 本番（Vercel）の配信ヘッダーとテストファイルの転送
+│   ├── .vercelignore          # テスト類を本番の配信から外す
 │   ├── docs-images/           # ドキュメント用画像
 │   ├── icons/                 # PWAアイコン（SVG→PNG生成）
 │   │   └── splash/            # iOSスプラッシュ画像（generate_splash.py生成）
@@ -47,6 +50,7 @@ tana/
 │   ├── generate_splash.py     # iOSスプラッシュ画像生成
 │   ├── generate-icons.sh      # SVG→PNGアイコン生成
 │   ├── generate_version.sh    # version.js 生成
+│   ├── test.sh                # 全テストの入口（段ごとに期限・CI もこれを使う）
 │   └── md-to-html.py          # Markdown→HTMLコンバーター
 ├── tools/                     # 開発補助ツール
 │   ├── generate_sample_data.js  # サンプルデータ生成
@@ -54,8 +58,9 @@ tana/
 ├── tasks/
 │   ├── lessons.md             # バグパターン集
 │   └── walkthrough-results/   # 画面ウォークスルー結果
+├── .github/workflows/test.yml # CI（scripts/test.sh を回す）
 ├── nginx/
-│   └── default.conf           # Nginx設定
+│   └── default.conf           # Nginx設定（セキュリティヘッダーは vercel.json と同じ値）
 ├── Dockerfile                 # アプリ用Dockerfile（Nginx）
 ├── Dockerfile.test            # テスト用Dockerfile（Puppeteer）
 ├── docker-compose.yml         # Docker Compose定義
@@ -78,6 +83,9 @@ bash scripts/build-docs.sh
 
 # ユニットテスト
 npm test
+
+# 全テスト（ユニット・ロサンゼルス時間のユニット・E2E を段ごとの期限つきで。CI と同じ）
+bash scripts/test.sh
 
 # E2Eテスト（Docker内で実行）
 docker compose run --rm tana-test
@@ -102,6 +110,7 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 ## Service Worker キャッシュ戦略
 
 - **Cache-first + network fallback**: fetch 時にキャッシュを優先、ミス時にネットワークへフォールバック
+- **キャッシュしないもの**: クエリ付きの URL（お知らせの確認 `?_t=` など）・`/notify.html`・`/sample_data.json`。古いキャッシュの削除は `tana-` で始まるものだけ
 - **Precache**: インストール時に `PRECACHE_ASSETS` の全アセットをキャッシュ
 - **SKIP_WAITING**: クライアントからの `SKIP_WAITING` メッセージで `skipWaiting()` を実行。`clients.claim()` は activate イベントで実行（別ハンドラ）
 - **SPA offline fallback**: ドキュメントリクエストがキャッシュ・ネットワーク両方で失敗 → キャッシュ済み `/index.html` にフォールバック
@@ -144,7 +153,7 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 
 - `npm test` でユニットテストが全件パス
   - **注意**: `npm test` はJestの2プロジェクト（unit + e2e）を実行するが、E2Eは `E2E_APP_IP` 環境変数がない場合サイレントにスキップされる。ローカルで `npm test` が成功してもE2Eは未検証
-- `docker compose run --rm tana-test` でE2Eテストが全件パス
+- `bash scripts/test.sh` で全段がパス（E2E を含む。`docker compose run --rm tana-test` でも可）
 - 変更したコードに関連するドキュメントが更新済み
 - 動作を証明できるまでタスクを完了とマークしない
 

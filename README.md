@@ -77,6 +77,12 @@ npm test
 docker compose run --rm tana-test
 ```
 
+### 全テスト（CI と同じ）
+ユニット・ロサンゼルス時間でのユニット・E2E（`security.e2e.test.js` を含む）を、段ごとに期限（既定 900 秒）を付けて回します。
+```bash
+bash scripts/test.sh
+```
+
 ---
 
 ## ドキュメント

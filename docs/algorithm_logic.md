@@ -8,7 +8,25 @@ UI側ユーティリティ（ID生成・写真圧縮）は `local_app/script.js`
 
 ## 1. 在庫計算アルゴリズム
 
-### 1.1 現在庫計算 (`calculateCurrentStock`)
+### 1.0 数量の保存形式（符号つき）
+
+取引の `quantity` は符号つきの整数で保存する。
+在庫の計算はすべて、この符号をそのまま足し合わせる前提で組んである。
+
+| 取引種別 | 保存する数量 | 例 |
+|---------|------------|-----|
+| `receive`（入庫） | 正 | `+20` |
+| `use`（使用） | 負 | `-3` |
+| `sell`（販売） | 負 | `-2` |
+| `dispose`（廃棄） | 負 | `-1` |
+| `adjust`（棚卸調整） | 正または負（0 は不可） | `+2` / `-1` |
+
+入出庫フォームでは正の数を入力させ、使用・販売のときだけ保存の直前に符号を反転する（`OUTGOING_TYPES` に含まれる種別）。
+符号が種別に合わない取引は、`validateTransaction` とインポート検証の両方で拒否する（5.3・5.4）。
+
+---
+
+### 1.1 現在庫計算 (`quantityOf` / `calculateCurrentStock` / `buildStockMap`)
 
 **ファイル**: `local_app/tana.calc.js`
 
@@ -20,44 +38,45 @@ UI側ユーティリティ（ID生成・写真圧縮）は `local_app/script.js`
 
 **アルゴリズム**:
 ```
+FUNCTION quantityOf(tx)
+    IF tx が falsy OR tx.transactionType が TRANSACTION_TYPES に含まれない THEN
+        RETURN 0                 // 未知の種別は数えない
+    END IF
+    IF typeof tx.quantity === 'number' AND Number.isFinite(tx.quantity) THEN
+        RETURN tx.quantity       // 符号つきの値をそのまま返す
+    END IF
+    RETURN 0                     // 文字列・NaN・Infinity は 0（文字列を連結しない）
+END FUNCTION
+
 FUNCTION calculateCurrentStock(transactions)
     IF transactions が配列でない OR 空配列 THEN
         RETURN 0
     END IF
+    RETURN transactions の quantityOf(tx) の合計
+END FUNCTION
 
-    sum = 0
+FUNCTION buildStockMap(transactions)
+    map = Object.create(null)    // プロトタイプを持たない辞書（productId が "__proto__" でも汚れない）
     FOR EACH tx IN transactions
-        qty = Number(tx.quantity) OR 0
-
-        SWITCH tx.transactionType
-            CASE 'receive':
-                sum += qty          // 入庫：加算
-            CASE 'use':
-                sum -= qty          // 使用：減算
-            CASE 'sell':
-                sum -= qty          // 販売：減算
-            CASE 'dispose':
-                sum -= qty          // 廃棄：減算
-            CASE 'adjust':
-                sum += qty          // 調整：符号付き加算（正=増、負=減）
-            DEFAULT:
-                何もしない          // 未知の種別は無視
-        END SWITCH
+        IF typeof tx.productId !== 'string' THEN CONTINUE
+        map[tx.productId] = (map[tx.productId] OR 0) + quantityOf(tx)
     END FOR
-
-    RETURN sum
+    RETURN map
 END FUNCTION
 ```
 
+種別で加算・減算を切り替える処理は持たない。
+減らす向きは保存時の符号で表しているので、合計を取るだけで在庫数になる。
+
 **計算例**:
 
-| # | 取引種別 | 数量 | 計算式 | 累計 |
-|---|---------|------|--------|------|
+| # | 取引種別 | 保存された数量 | 計算式 | 累計 |
+|---|---------|-------------|--------|------|
 | 1 | receive | 20 | 0 + 20 | 20 |
-| 2 | use | 3 | 20 - 3 | 17 |
-| 3 | sell | 2 | 17 - 2 | 15 |
+| 2 | use | -3 | 20 + (-3) | 17 |
+| 3 | sell | -2 | 17 + (-2) | 15 |
 | 4 | adjust | -1 | 15 + (-1) | 14 |
-| 5 | dispose | 1 | 14 - 1 | 13 |
+| 5 | dispose | -1 | 14 + (-1) | 13 |
 
 **エッジケース**:
 | 入力 | 出力 | 理由 |
@@ -65,92 +84,136 @@ END FUNCTION
 | `null` | 0 | 配列でない |
 | `undefined` | 0 | 配列でない |
 | `[]` | 0 | 空配列 |
-| `[{transactionType: 'unknown', quantity: 5}]` | 0 | 未知の取引種別は無視 |
-| `[{transactionType: 'receive', quantity: 'abc'}]` | 0 | `Number('abc')` は NaN、`\|\| 0` で 0 |
-| `[{transactionType: 'receive', quantity: -5}]` | -5 | 数量がそのまま加算される |
+| `[{transactionType: 'unknown', quantity: 5}]` | 0 | 未知の取引種別は数えない |
+| `[{transactionType: 'receive', quantity: 'abc'}]` | 0 | 数でない数量は 0 |
+| `[{transactionType: 'receive', quantity: 5}, {transactionType: 'use', quantity: '3'}]` | 5 | 文字列の `'3'` は数えない（`'5' + '3'` のような連結もしない） |
+| `[{transactionType: 'use', quantity: -5}]` | -5 | 在庫は負にもなる |
 
 ---
 
-### 1.2 ロット別在庫計算 (`calculateStockByLot`)
+### 1.2 ロット別在庫計算（FEFO）(`calculateLotBalances` / `calculateStockByLot` / `buildLotBalanceMap`)
 
 **ファイル**: `local_app/tana.calc.js`
 
+出庫はロットを指定しないことが多い。
+そこで、出庫を「期限の早いロットから使った」とみなして割り当て（FEFO: First Expired, First Out）、ロットごとの残量を求める。
+期限アラート（4.2）と使用期限レポート（9.3）は、この残量だけを見る。
+使い切ったロットは残量 0 になるので、どちらにも出ない。
+
 **入力**:
-- `transactions`: Array — 対象商品の取引履歴配列
+- `transactions`: Array — 1商品の取引履歴配列
 
 **出力**:
-- `Array<{lotNumber: string, expiryDate: string|null, quantity: number}>` — ロットごとの在庫一覧（数量0のロットは除外）
+- `Array<{lotNumber: string, expiryDate: string, quantity: number}>` — 残量が正のロットだけ（最初に積まれた順）。期限なし・ロット番号なしは空文字列
 
 **アルゴリズム**:
 ```
-FUNCTION calculateStockByLot(transactions)
+FUNCTION calculateLotBalances(transactions)
     IF transactions が配列でない OR 空配列 THEN
         RETURN []
     END IF
 
-    lots = {}   // キー: ロット番号、値: {lotNumber, expiryDate, quantity}
+    lots = []          // {lotNumber, expiryDate, quantity, seq}
+    byKey = Map()      // キー: lotNumber + '\u0000' + expiryDate（Map なので "__proto__" でも安全）
+    deficit = 0        // 在庫を超えて出庫した分（不足）
 
-    FOR EACH tx IN transactions
-        lot = tx.lotNumber OR ''    // ロット番号なしは空文字列でグルーピング
+    // 1. 数量が 0 以外の取引を「日付 → createdAt → 元の並び順」で並べる
+    ordered = transactions を quantityOf(tx) !== 0 で絞り、上の順で整列
 
-        IF lots[lot] が存在しない THEN
-            lots[lot] = {
-                lotNumber: lot,
-                expiryDate: tx.expiryDate OR null,
-                quantity: 0
-            }
+    FOR EACH tx IN ordered
+        q = quantityOf(tx)
+
+        IF q > 0 THEN
+            // 2. 正の取引は、まず不足を埋める
+            fill = min(deficit, q)
+            deficit -= fill
+            q -= fill
+            IF q === 0 THEN CONTINUE
+
+            // 3. 残りをロットに積む。入庫は lotNumber＋期限のロット、正の調整は期限なしの「不明ロット」
+            IF tx.transactionType === 'adjust' THEN
+                lotNumber = '' ; expiryDate = ''
+            ELSE
+                lotNumber = tx.lotNumber が文字列なら その値、それ以外 ''
+                expiryDate = tx.expiryDate が実在する日付なら その値、それ以外 ''
+            END IF
+            lot = byKey[lotNumber, expiryDate] が無ければ作って lots の末尾へ
+            lot.quantity += q
+        ELSE
+            // 4. 出庫・負の調整は、残量が正のロットを FEFO の順に並べて減らす
+            need = -q
+            available = lots の quantity > 0 のものを compareLotFefo で整列
+            IF tx.lotNumber が空でない文字列 THEN
+                need = takeFromLots(available のうち lotNumber が一致するもの, need)   // 指定ロットから先に
+            END IF
+            need = takeFromLots(available, need)                                     // 残りは期限の早いロットから
+            deficit += need                                                          // 足りない分は不足として持ち越す
         END IF
-
-        qty = Number(tx.quantity) OR 0
-
-        SWITCH tx.transactionType
-            CASE 'receive':
-                lots[lot].quantity += qty
-                IF tx.expiryDate が存在する THEN
-                    lots[lot].expiryDate = tx.expiryDate   // 入庫時に使用期限を更新
-                END IF
-            CASE 'use', 'sell', 'dispose':
-                lots[lot].quantity -= qty
-            CASE 'adjust':
-                lots[lot].quantity += qty   // 符号付き
-        END SWITCH
     END FOR
 
-    // 数量が 0 のロットを除外して返却
-    RETURN lots の全エントリ WHERE quantity !== 0
+    RETURN lots の quantity > 0 のものを {lotNumber, expiryDate, quantity} にして返す
+END FUNCTION
+
+FUNCTION compareLotFefo(a, b)
+    期限の早い順。期限なし（''）は最後。期限が同じなら先に積まれたロット（seq の小さい順）
+END FUNCTION
+
+FUNCTION takeFromLots(lots, need)
+    lots を先頭から見て、min(lot.quantity, need) ずつ減らす。減らしきれなかった need を返す
 END FUNCTION
 ```
 
-**計算例**:
+不足を次の正の取引で先に埋めるため、ロットの残量の合計は常に `max(0, 在庫数)` と一致する。
 
-入力トランザクション:
-| # | ロット番号 | 取引種別 | 数量 | 使用期限 |
-|---|-----------|---------|------|---------|
-| 1 | LOT-A | receive | 10 | 2026-06-30 |
-| 2 | LOT-B | receive | 5 | 2026-12-31 |
-| 3 | LOT-A | use | 3 | - |
-| 4 | LOT-B | sell | 5 | - |
+`calculateStockByLot(transactions)` は `calculateLotBalances` をそのまま呼ぶ別名である。
+`buildLotBalanceMap(transactions)` は取引を `productId` ごとに分け、商品ごとに `calculateLotBalances` を呼んで `{ productId: [ロット] }`（プロトタイプを持たない辞書）を返す。
 
-出力:
-| ロット番号 | 使用期限 | 数量 |
-|-----------|---------|------|
-| LOT-A | 2026-06-30 | 7 |
+**計算例1**（期限の早いロットから減る）:
 
-（LOT-B は数量 0 のため除外）
+| # | 日付 | 取引種別 | 数量 | ロット | 使用期限 |
+|---|------|---------|------|-------|---------|
+| 1 | 2026-01-01 | receive | 10 | B | 2027-06-01 |
+| 2 | 2026-01-02 | receive | 10 | A | 2027-01-01 |
+| 3 | 2026-01-03 | use | -12 | （指定なし） | - |
+
+#3 の 12 は、期限の早い A から 10、残り 2 を B から減らす。
+
+| ロット | 使用期限 | 残量 |
+|-------|---------|------|
+| B | 2027-06-01 | 8 |
+
+（A は使い切ったので出力に含まれない）
+
+**計算例2**（不足の持ち越し）:
+
+| # | 日付 | 取引種別 | 数量 | ロット | 使用期限 |
+|---|------|---------|------|-------|---------|
+| 1 | 2026-01-01 | use | -3 | - | - |
+| 2 | 2026-01-02 | receive | 5 | A | 2027-01-01 |
+
+#1 の時点でロットが無いので不足 3 を持つ。
+#2 の 5 はまず不足 3 を埋め、残り 2 を A に積む。
+出力は `[{lotNumber: 'A', expiryDate: '2027-01-01', quantity: 2}]`、在庫数も 2 で一致する。
 
 **エッジケース**:
 | 入力 | 出力 | 理由 |
 |------|------|------|
 | `null` | `[]` | 配列でない |
-| ロット番号なしのトランザクションのみ | `[{lotNumber: '', ...}]` | 空文字列でグルーピング |
-| 同一ロットに複数回 receive | 最後の expiryDate が採用される | receive ごとに expiryDate を上書き |
-| 全ロットの数量が 0 | `[]` | すべてフィルタで除外 |
+| 後から入った期限の早いロット | 前の出庫には使われない | 日付順に処理する |
+| ロット番号を指定した出庫 | 指定ロットから先に減る | 指定ロットで足りない分だけ FEFO で他から減らす |
+| 期限なしのロットと期限ありのロットがある | 期限ありから減る | 期限なしは FEFO の最後 |
+| 正の調整 | 期限なしの不明ロットに積む | 調整の取引にロット・期限を持たせない |
+| 同じロット番号で期限が違う入庫 | 別のロット | キーは ロット番号＋期限 |
+| ロット番号 `"__proto__"` | 通常のロットとして扱う | Map で引くのでプロトタイプを汚さない |
+| 全ロットを使い切った | `[]` | 残量 0 のロットは返さない |
 
 ---
 
 ### 1.3 在庫金額計算 (`calculateStockValue`)
 
 **ファイル**: `local_app/tana.calc.js`
+
+在庫金額は、在庫数に入庫の加重平均単価を掛けて求める。
 
 **入力**:
 - `transactions`: Array — 対象商品の取引履歴配列
@@ -165,20 +228,22 @@ FUNCTION calculateStockValue(transactions)
         RETURN 0
     END IF
 
-    totalQty = calculateCurrentStock(transactions)
+    totalQty = calculateCurrentStock(transactions)   // 符号つきの合計
     IF totalQty <= 0 THEN
         RETURN 0
     END IF
 
-    // 入庫トランザクションのみから加重平均単価を算出
+    // 入庫（数量が正）だけから加重平均単価を出す
     totalCost = 0
     totalReceived = 0
     FOR EACH tx IN transactions
         IF tx.transactionType === 'receive' THEN
-            qty = Number(tx.quantity) OR 0
-            unitCost = Number(tx.unitCost) OR 0
-            totalCost += qty * unitCost
-            totalReceived += qty
+            qty = quantityOf(tx)
+            unitCost = tx.unitCost が有限の数なら その値、それ以外 0
+            IF qty > 0 THEN
+                totalCost += qty * unitCost
+                totalReceived += qty
+            END IF
         END IF
     END FOR
 
@@ -193,19 +258,19 @@ END FUNCTION
 
 **計算例**:
 
-| # | 取引種別 | 数量 | 仕入単価 | 小計コスト |
-|---|---------|------|---------|-----------|
+| # | 取引種別 | 保存された数量 | 仕入単価 | 小計コスト |
+|---|---------|-------------|---------|-----------|
 | 1 | receive | 10 | 800 | 8,000 |
 | 2 | receive | 5 | 900 | 4,500 |
-| 3 | use | 3 | - | - |
+| 3 | use | -3 | - | - |
 
 計算:
 ```
-totalQty = 10 + 5 - 3 = 12
+totalQty = 10 + 5 + (-3) = 12
 totalCost = 8,000 + 4,500 = 12,500
 totalReceived = 10 + 5 = 15
 avgCost = 12,500 / 15 = 833.333...
-在庫金額 = Math.round(12 * 833.333...) = Math.round(10,000) = 10,000
+在庫金額 = Math.round(12 * 833.333...) = 10,000
 ```
 
 **エッジケース**:
@@ -214,7 +279,7 @@ avgCost = 12,500 / 15 = 833.333...
 | 空配列 | 0 | 初期チェックで return |
 | 在庫数 <= 0 | 0 | `totalQty <= 0` で return |
 | 入庫なし（use/adjust のみ） | 0 | `totalReceived === 0` で return |
-| unitCost が未設定 | 0 | `Number(undefined) \|\| 0` で単価 0 |
+| unitCost が未設定・null | 0 | 単価 0 として数える（入庫数には含める） |
 
 ---
 
@@ -226,70 +291,72 @@ avgCost = 12,500 / 15 = 833.333...
 
 **入力**:
 - `expiryDate`: string|null — 使用期限（YYYY-MM-DD 形式）
-- `alertDays`: number — アラート日数（期限前の警告対象日数）
-- `refDate`: Date|string — 基準日
+- `alertDays`: number — アラート日数（期限前の警告対象日数。0 も有効）
+- `refDate`: Date|string — 基準日（省略時は今日）
 
 **出力**:
 - `string` — `"ok"` | `"warning"` | `"expired"`
 
+日数は、年月日から作った「日番号」の差で数える。
+`new Date('YYYY-MM-DD')` は UTC の0時と解釈されるので、UTC より西のタイムゾーンでは前日になる。
+時刻を含む Date どうしの差を 86400000 で割ると、夏時間の切り替えでも1日ずれる。
+日番号を使うのは、この2つのずれを避けるためである。
+
+**補助関数**:
+```
+FUNCTION parseDateOnly(str)
+    str が /^(\d{4})-(\d{2})-(\d{2})$/ に合わない THEN RETURN null
+    new Date(年, 月-1, 日) を地方時で作り、年月日が入力と一致しなければ null（2026-02-30 などは不可）
+END FUNCTION
+
+FUNCTION toDayNumber(value)
+    value が Date なら 地方時の getFullYear / getMonth / getDate を取る（無効な Date は null）
+    value が文字列なら "/" を "-" に直して parseDateOnly（失敗なら null）
+    その年月日を UTC の0時として Date.UTC 相当の時刻を作り、86400000 で割った整数を返す
+END FUNCTION
+
+FUNCTION daysUntilExpiry(expiryDate, refDate)
+    e = toDayNumber(expiryDate)
+    r = toDayNumber(refDate 省略時は new Date())
+    IF e または r が null THEN RETURN null
+    RETURN e - r               // 当日は 0、過ぎたら負
+END FUNCTION
+```
+
 **アルゴリズム**:
 ```
 FUNCTION getExpiryStatus(expiryDate, alertDays, refDate)
-    // 使用期限が未設定 or 空文字列の場合
-    IF expiryDate が空 OR 空文字列 THEN
-        RETURN "ok"
+    days = daysUntilExpiry(expiryDate, refDate)
+    IF days === null THEN
+        RETURN "ok"               // 期限なし・実在しない日付・基準日が不正
     END IF
 
-    expiry = Date(expiryDate) に変換
-    IF expiry が無効な日付 THEN
-        RETURN "ok"
-    END IF
-
-    // refDate を Date オブジェクトに変換（Date インスタンスならコピー、文字列なら変換）
-    ref = refDate のコピーまたは変換
-    IF ref が無効な日付 THEN
-        RETURN "ok"
-    END IF
-
-    // 時刻を 00:00:00.000 にリセット（日付のみで比較）
-    expiry.setHours(0, 0, 0, 0)
-    ref.setHours(0, 0, 0, 0)
-
-    // 1. 期限切れ判定: 使用期限 < 基準日
-    IF expiry < ref THEN
+    // 1. 期限切れ: 期限日 < 基準日（期限日の当日は期限切れではない）
+    IF days < 0 THEN
         RETURN "expired"
     END IF
 
-    // 2. 警告判定: 基準日 + alertDays 以内
-    warningDate = ref + (Number(alertDays) OR 0) 日
-    IF expiry <= warningDate THEN
+    // 2. 警告: 0 <= 残日数 <= アラート日数
+    limit = Number(alertDays) が有限で正なら その値、それ以外 0
+    IF days <= limit THEN
         RETURN "warning"
     END IF
 
-    // 3. 問題なし
     RETURN "ok"
 END FUNCTION
 ```
 
 **判定フロー図**:
 ```
-expiryDate 未設定? ──YES──> "ok"
+期限なし・日付が不正? ──YES──> "ok"
         |
        NO
         |
-日付パース失敗? ──YES──> "ok"
+残日数 < 0（期限日 < 基準日）? ──YES──> "expired"
         |
        NO
         |
-refDate パース失敗? ──YES──> "ok"
-        |
-       NO
-        |
-expiry < ref? ──YES──> "expired"
-        |
-       NO
-        |
-expiry <= ref + alertDays? ──YES──> "warning"
+残日数 <= アラート日数? ──YES──> "warning"
         |
        NO
         |
@@ -298,23 +365,40 @@ expiry <= ref + alertDays? ──YES──> "warning"
 
 **境界値テーブル** (alertDays=30, ref=2026-03-01):
 
-| expiryDate | 計算 | 判定 | 理由 |
-|-----------|------|------|------|
-| (空) | - | ok | 使用期限未設定 |
-| "invalid" | - | ok | 日付パース失敗 |
-| 2026-02-28 | 2/28 < 3/1 | expired | 基準日より前 |
-| 2026-03-01 | 3/1 < 3/1 → false | warning | 同日は expired ではない。3/1 <= 3/31 → warning |
-| 2026-03-15 | 3/15 < 3/1 → false | warning | 3/15 <= 3/31(=3/1+30) → warning |
-| 2026-03-31 | 3/31 <= 3/31 | warning | ちょうど warningDate と同日 |
-| 2026-04-01 | 4/1 <= 3/31 → false | ok | warningDate を超過 |
+| expiryDate | 残日数 | 判定 | 理由 |
+|-----------|-------|------|------|
+| (空) | null | ok | 使用期限未設定 |
+| "invalid" | null | ok | 日付として読めない |
+| 2026-02-30 | null | ok | 実在しない日付 |
+| 2026-02-28 | -1 | expired | 基準日より前 |
+| 2026-03-01 | 0 | warning | 当日は expired ではない。0 <= 30 |
+| 2026-03-15 | 14 | warning | 14 <= 30 |
+| 2026-03-31 | 30 | warning | ちょうどアラート日数 |
+| 2026-04-01 | 31 | ok | アラート日数を超える |
 
-**alertDays=0 の特殊ケース** (ref=2026-03-01):
+**alertDays=0 の場合** (ref=2026-03-01):
 
 | expiryDate | 判定 | 理由 |
 |-----------|------|------|
 | 2026-02-28 | expired | 基準日より前 |
-| 2026-03-01 | warning | 同日: 3/1 <= 3/1(=3/1+0) → warning |
-| 2026-03-02 | ok | 3/2 <= 3/1 → false |
+| 2026-03-01 | warning | 残日数 0 <= 0 |
+| 2026-03-02 | ok | 残日数 1 > 0 |
+
+**基準日が Date のとき**: 地方時の年月日だけを使う。
+`new Date(2026, 2, 10, 23, 30)` を基準日にしても、期限 2026-03-10 の残日数は 0 で、判定は warning になる。
+
+**アラート日数の決め方** (`resolveExpiryAlertDays(product, defaultDays)`):
+
+呼び出し側（4.2・9.3）は、商品ごとに次の順で日数を決めてから `getExpiryStatus` に渡す。
+
+| 順 | 値 | 採用する条件 |
+|---|-----|------------|
+| 1 | 商品の `expiryAlertDays` | 0〜3650 の整数（**0 も有効**） |
+| 2 | 在庫設定の `expiryWarningDays` | 0〜3650 の整数 |
+| 3 | `DEFAULT_EXPIRY_ALERT_DAYS` | 30 |
+
+空文字列・`null`・真偽値・範囲外・整数でない値は「設定なし」として次の候補へ進む。
+以前あった「残り30日以内を一律に `critical`（期限間近）とする」判定は廃止した。
 
 ---
 
@@ -624,55 +708,97 @@ END FUNCTION
 
 （P-0002 は差異 0 のため生成されない）
 
+**注意**: 画面の棚卸完了（3.4）はこの関数を呼ばない。
+完了時点の在庫との差を、`countId` やロット・期限の空欄を含む保存形式の取引として、トランザクションの中で直接作る。
+この関数は計算の単体検証用に残している。
+
 ---
 
-### 3.4 未カウント商品の自動補完 (`completeCount` 内処理)
+### 3.4 棚卸完了処理（`completeCount` / `applyCountCompletion`）
 
-**ファイル**: `local_app/script.js` — `completeCount()` 関数
+**ファイル**: `local_app/script.js`
 
-**概要**: 棚卸完了時に未カウント商品がある場合、理論在庫数（systemQuantity）で自動補完する。
+**概要**: 棚卸の完了は、読み直し・完了時点の在庫の計算・調整取引の追加・完了の記録を、`inventory_counts` と `stock_transactions` にまたがる1つの読み書きトランザクション（`runWriteTx`）で行う。
+調整は、棚卸を始めた時点の在庫ではなく**完了した時点の在庫**との差で作る。
+棚卸の最中に入庫・使用があっても、その分を調整で二重に数えないためである。
 
 **アルゴリズム**:
 ```
-FUNCTION completeCount() 内の自動補完処理
-    items = activeCount.items OR []
+FUNCTION completeCount()
+    IF activeCountId が無い THEN RETURN
+    runExclusive('complete-count'):              // 連打で2回走らせない
+        IF NOT showConfirm('棚卸を完了しますか？…') THEN RETURN
 
-    // 1. 未カウント商品を抽出
-    uncounted = items.filter(item => item.status !== 'counted')
-
-    // 2. 未カウント商品がある場合、確認ダイアログを表示
-    IF uncounted.length > 0 THEN
-        autoFill = showConfirm('未カウントの商品が ' + uncounted.length + ' 件あります。\n理論在庫数で棚卸しますか？')
-        IF autoFill が false THEN
-            RETURN  // 棚卸完了を中止
+        current = dbGet('inventory_counts', countId)
+        IF current が無い OR current.status !== 'in_progress' THEN
+            トースト「この棚卸は既に完了または中止されています」; 一覧を再描画; RETURN
         END IF
 
-        // 3. 未カウント商品に理論在庫数を設定
-        FOR EACH item IN uncounted
-            item.actualQuantity = item.systemQuantity
-            item.status = 'counted'
-        END FOR
-    END IF
+        uncounted = current.items のうち status !== 'counted' のもの
+        autoFill = false
+        IF uncounted.length > 0 THEN
+            autoFill = showConfirm('未カウントの商品が N 件あります。\n現在の在庫数で棚卸しますか？')
+            IF NOT autoFill THEN RETURN         // 完了処理全体を中止
+        END IF
 
-    // 4. 以降、通常の棚卸完了フロー（差異レポート生成・調整トランザクション作成）に進む
+        runWriteTx(['inventory_counts', 'stock_transactions']):
+            count = countStore.get(countId)      // トランザクションの中で読み直す
+            IF count が無い OR count.status !== 'in_progress' THEN
+                中止（別のタブで完了・中止済み。何も書かない）
+            END IF
+            all = txStore.getAll()
+            applyCountCompletion(count, all, autoFill)
+        activeCountId = null
+        トースト「棚卸完了: N 品目中 M 品目一致、K 件調整」
+    一覧を再描画
+END FUNCTION
+
+FUNCTION applyCountCompletion(count, transactions, autoFill)
+    stockMap = buildStockMap(transactions)      // 完了時点の在庫
+    now = 現在日時（ISO 8601）
+    items = count.items を次のように置き換える:
+        stockNow = stockMap[item.productId] OR 0
+        counted = item.status === 'counted' AND actualQuantity が数
+        IF NOT counted AND NOT autoFill THEN 中止
+        systemQuantity = stockNow                // 完了時点の在庫に置き換える
+        actualQuantity = counted ? item.actualQuantity : stockNow
+        status = 'counted'
+    FOR EACH item IN items
+        diff = actualQuantity - systemQuantity
+        IF diff !== 0 THEN
+            txStore.add({ id, productId, transactionType: 'adjust', quantity: diff,
+                          date: 今日（完了した日）, lotNumber: '', expiryDate: '',
+                          notes: '棚卸調整 (ID: <count.id>)', countId: count.id, createdAt: now })
+        END IF
+    END FOR
+    completed = { ...count, items, status: 'completed', completedAt: now }
+    countStore.put({ ...completed, varianceReport: buildVarianceReport(completed) })
 END FUNCTION
 ```
 
-**動作例**:
+調整の数量は完了時点の在庫との差なので、取引の日付も完了した日にする。棚卸の日の控えは `notes` と `countId`。
+トランザクションの中で中止したときは、調整取引も完了の記録も書かれない。
+別のタブで同じ棚卸を同時に完了しても、後から走った側は読み直しの時点で `status !== 'in_progress'` を見て止まるので、調整は1回だけ書かれる。
 
-棚卸に5商品あり、3商品がカウント済み・2商品が未カウントの場合:
+**動作例**（棚卸開始時から完了までに、クリームD に 2 の入庫があった場合）:
 
-| 商品 | カウント前 status | systemQuantity | actualQuantity（補完前） | actualQuantity（補完後） |
-|------|-----------------|----------------|------------------------|------------------------|
-| シャンプーA | counted | 10 | 12 | 12 |
-| トリートメントB | counted | 5 | 5 | 5 |
-| オイルC | counted | 8 | 6 | 6 |
-| クリームD | pending | 3 | null | 3 |
-| ワックスE | pending | 7 | null | 7 |
+| 商品 | 開始時の理論在庫 | 完了時の在庫 | 入力した実数 | 完了後の systemQuantity | 完了後の actualQuantity | 調整 |
+|------|----------------|------------|------------|----------------------|----------------------|------|
+| シャンプーA | 10 | 10 | 12 | 10 | 12 | +2 |
+| トリートメントB | 5 | 5 | 5 | 5 | 5 | なし |
+| クリームD | 3 | 5 | 未カウント | 5 | 5 | なし |
 
-確認ダイアログ: 「未カウントの商品が 2 件あります。理論在庫数で棚卸しますか？」
+未カウントのクリームD は、確認のうえ完了時点の在庫 5 で埋める。
+開始時の理論在庫 3 で埋めると、途中の入庫 2 を打ち消す調整 -2 が入ってしまう。
 
-**注意**: ユーザーが確認ダイアログでキャンセルした場合、棚卸完了処理全体が中止される。
+**関連する排他制御**:
+
+| 操作 | トランザクション内で確かめること | 確かめた結果が不可のとき |
+|------|------------------------------|---------------------|
+| 開始（`startNewCount`） | `status` 索引で `in_progress` の件数が 0 | 「進行中の棚卸があります」で中止 |
+| テンキーの確定（`confirmNumpad`） | 棚卸が `in_progress` で、同じ位置の品目の `productId` が開いたときと同じ | 中止してテンキーを閉じ、一覧を再描画 |
+| 中止（`cancelCount`） | 棚卸が `in_progress` | 「この棚卸は既に完了または中止されています」 |
+| 完了（`completeCount`） | 上記のとおり | 何も書かない |
 
 ---
 
@@ -729,70 +855,82 @@ END FUNCTION
 **ファイル**: `local_app/tana.calc.js`
 
 **入力**:
-- `stockByLotMap`: Object — `{ productId: [{lotNumber, expiryDate, quantity}] }` 形式のロット別在庫マップ
+- `stockByLotMap`: Object — `buildLotBalanceMap` の結果（`{ productId: [{lotNumber, expiryDate, quantity}] }`。FEFO で割り当てた後の残量）
 - `products`: Array — 商品マスタ配列（各商品に `id`, `expiryAlertDays` プロパティ）
+- `refDate`: Date|string — 基準日（省略時は今日）
+- `defaultAlertDays`: number — 在庫設定の `expiryWarningDays`
 
 **出力**:
-- `Array<{lotNumber, expiryDate, quantity, status, productId}>` — warning または expired のロット一覧
+- `Array<{lotNumber, expiryDate, quantity, status, daysUntil, productId}>` — warning または expired のロット一覧（`daysUntil` の昇順）
 
 **アルゴリズム**:
 ```
-FUNCTION getExpiryAlerts(stockByLotMap, products)
+FUNCTION getExpiryAlerts(stockByLotMap, products, refDate, defaultAlertDays)
     IF stockByLotMap が falsy OR products が配列でない THEN
         RETURN []
     END IF
 
-    now = 現在日時（new Date()）
+    ref = refDate 省略時は new Date()
     result = []
 
     FOR EACH product IN products
-        lots = stockByLotMap[product.id]
-        IF lots が配列でない THEN
-            CONTINUE      // この商品にロットデータなし
+        IF product.id が文字列でない OR stockByLotMap が product.id を自分のキーとして持たない THEN
+            CONTINUE
         END IF
+        lots = stockByLotMap[product.id]
+        IF lots が配列でない THEN CONTINUE
 
-        alertDays = Number(product.expiryAlertDays) OR 0
+        alertDays = resolveExpiryAlertDays(product, defaultAlertDays)   // 商品 → 在庫設定 → 30
 
         FOR EACH lot IN lots
-            status = getExpiryStatus(lot.expiryDate, alertDays, now)
-
+            IF NOT (Number(lot.quantity) > 0) THEN CONTINUE              // 使い切ったロットは出さない
+            status = getExpiryStatus(lot.expiryDate, alertDays, ref)
             IF status === "warning" OR status === "expired" THEN
                 result に追加:
-                    lotNumber:  lot.lotNumber
-                    expiryDate: lot.expiryDate
-                    quantity:   lot.quantity
-                    status:     status
-                    productId:  product.id
+                    lotNumber, expiryDate, quantity, status,
+                    daysUntil: daysUntilExpiry(lot.expiryDate, ref),
+                    productId: product.id
             END IF
         END FOR
     END FOR
 
-    RETURN result
+    RETURN result を daysUntil の昇順で並べたもの
 END FUNCTION
 ```
 
-**計算例** (現在日: 2026-03-05):
+**呼び出し側**（`loadDashboard`）:
+- 取引は有効な商品（`isActive !== false`）のものだけを `buildLotBalanceMap` に渡す
+- 商品は有効で `trackExpiry` が真のものだけを渡す
+- `refDate` は `new Date()`、`defaultAlertDays` は在庫設定の期限アラート日数
+
+**計算例** (基準日: 2026-03-05、在庫設定の expiryWarningDays: 30):
 
 商品マスタ:
-| product.id | expiryAlertDays |
-|-----------|----------------|
-| P-0001 | 30 |
-| P-0002 | 60 |
+| product.id | expiryAlertDays | 使う日数 |
+|-----------|----------------|---------|
+| P-0001 | 30 | 30 |
+| P-0002 | 60 | 60 |
+| P-0003 | 0 | 0 |
+| P-0004 | (未設定) | 30（在庫設定） |
 
-ロット別在庫マップ:
+ロット残量（FEFO の後）:
 | productId | lotNumber | expiryDate | quantity |
 |-----------|-----------|-----------|----------|
 | P-0001 | LOT-A | 2026-03-01 | 5 |
 | P-0001 | LOT-B | 2026-04-10 | 10 |
 | P-0002 | LOT-C | 2026-04-20 | 3 |
+| P-0003 | LOT-D | 2026-03-05 | 2 |
+| P-0004 | LOT-E | 2026-03-20 | 4 |
 
 出力:
-| lotNumber | expiryDate | quantity | status | productId |
-|-----------|-----------|----------|--------|-----------|
-| LOT-A | 2026-03-01 | 5 | expired | P-0001 |
-| LOT-C | 2026-04-20 | 3 | warning | P-0002 |
+| lotNumber | expiryDate | quantity | status | daysUntil | productId |
+|-----------|-----------|----------|--------|-----------|-----------|
+| LOT-A | 2026-03-01 | 5 | expired | -4 | P-0001 |
+| LOT-D | 2026-03-05 | 2 | warning | 0 | P-0003 |
+| LOT-E | 2026-03-20 | 4 | warning | 15 | P-0004 |
+| LOT-C | 2026-04-20 | 3 | warning | 46 | P-0002 |
 
-（LOT-B: 4/10 は 3/5+30=4/4 より後 → ok。LOT-C: 4/20 は 3/5+60=5/4 以内 → warning。）
+（LOT-B: 残日数 36 > 30 → ok。LOT-D: 期限当日なので expired ではなく warning。）
 
 ---
 
@@ -930,6 +1068,11 @@ FUNCTION validateProduct(product)
         errors に追加: '商品名は100文字以内で入力してください'
     END IF
 
+    // 商品コード: 任意、50文字以内
+    IF productCode が空でない AND String(productCode).length > 50 THEN
+        errors に追加: '商品コードは50文字以内で入力してください'
+    END IF
+
     // カテゴリ: 必須、"consumable" or "retail"
     IF product.category !== 'consumable' AND product.category !== 'retail' THEN
         errors に追加: 'カテゴリは「consumable」または「retail」を指定してください'
@@ -951,32 +1094,23 @@ FUNCTION validateProduct(product)
         END IF
     END IF
 
-    // 販売価格: 任意、0以上の数値
-    IF product.defaultPrice が null/undefined/空文字列 でない THEN
-        IF Number(defaultPrice) < 0 OR NaN THEN
-            errors に追加: '販売価格は0以上の数値を入力してください'
-        END IF
+    // 数値の項目: 空（null/undefined/空文字列）なら検証しない。真偽値は不可
+    // 販売価格・原価: 有限の数で 0〜999999999（MAX_AMOUNT）
+    IF defaultPrice が空でない AND NOT isNumInRange(defaultPrice, 0, 999999999) THEN
+        errors に追加: '販売価格は0以上の数値を入力してください'
+    END IF
+    IF costPrice が空でない AND NOT isNumInRange(costPrice, 0, 999999999) THEN
+        errors に追加: '原価は0以上の数値を入力してください'
     END IF
 
-    // 原価: 任意、0以上の数値
-    IF product.costPrice が null/undefined/空文字列 でない THEN
-        IF Number(costPrice) < 0 OR NaN THEN
-            errors に追加: '原価は0以上の数値を入力してください'
-        END IF
+    // 最小在庫数: 整数で 0〜999999（MAX_QUANTITY）
+    IF minStock が空でない AND NOT isIntInRange(minStock, 0, 999999) THEN
+        errors に追加: '最小在庫数は0以上の数値を入力してください'
     END IF
 
-    // 最小在庫数: 任意、0以上の数値
-    IF product.minStock が null/undefined/空文字列 でない THEN
-        IF Number(minStock) < 0 OR NaN THEN
-            errors に追加: '最小在庫数は0以上の数値を入力してください'
-        END IF
-    END IF
-
-    // 期限アラート日数: 任意、0以上の数値
-    IF product.expiryAlertDays が null/undefined/空文字列 でない THEN
-        IF Number(expiryAlertDays) < 0 OR NaN THEN
-            errors に追加: '期限アラート日数は0以上の数値を入力してください'
-        END IF
+    // 期限アラート日数: 整数で 0〜3650（MAX_EXPIRY_ALERT_DAYS）。0 も有効
+    IF expiryAlertDays が空でない AND NOT isIntInRange(expiryAlertDays, 0, 3650) THEN
+        errors に追加: '期限アラート日数は0以上の数値を入力してください'
     END IF
 
     RETURN {valid: errors.length === 0, errors: errors}
@@ -991,10 +1125,11 @@ END FUNCTION
 | category | 必須 | string | "consumable" or "retail" | カテゴリは「consumable」または「retail」を指定してください |
 | janCode | 任意 | string | JAN-8 or JAN-13、チェックデジット検証 | JANコードが不正です |
 | nameKana | 任意 | string | ひらがな・英数字・長音符(ー)・中黒(・)・ハイフン(-)・空白 | ふりがなに使用できない文字が含まれています |
-| defaultPrice | 任意 | number | >= 0 | 販売価格は0以上の数値を入力してください |
-| costPrice | 任意 | number | >= 0 | 原価は0以上の数値を入力してください |
-| minStock | 任意 | number | >= 0 | 最小在庫数は0以上の数値を入力してください |
-| expiryAlertDays | 任意 | number | >= 0 | 期限アラート日数は0以上の数値を入力してください |
+| productCode | 任意 | string | <= 50文字 | 商品コードは50文字以内で入力してください |
+| defaultPrice | 任意 | number | 有限、0〜999999999 | 販売価格は0以上の数値を入力してください |
+| costPrice | 任意 | number | 有限、0〜999999999 | 原価は0以上の数値を入力してください |
+| minStock | 任意 | number | 整数、0〜999999 | 最小在庫数は0以上の数値を入力してください |
+| expiryAlertDays | 任意 | number | 整数、0〜3650（0 も有効） | 期限アラート日数は0以上の数値を入力してください |
 
 ---
 
@@ -1003,7 +1138,7 @@ END FUNCTION
 **ファイル**: `local_app/tana.calc.js`
 
 **入力**:
-- `transaction`: Object — 取引データオブジェクト
+- `transaction`: Object — 取引データオブジェクト（保存形式。数量は符号つき）
 
 **出力**:
 - `{valid: boolean, errors: string[]}` — 検証結果とエラーメッセージ配列
@@ -1017,39 +1152,65 @@ FUNCTION validateTransaction(transaction)
         RETURN {valid: false, errors: ['取引データが空です']}
     END IF
 
-    // 商品ID: 必須
-    IF transaction.productId が falsy THEN
+    // 商品ID: 必須、文字列
+    IF transaction.productId が falsy OR 文字列でない THEN
         errors に追加: '商品IDは必須です'
     END IF
 
-    // 取引種別: 必須、有効値のみ
-    validTypes = ['receive', 'use', 'sell', 'adjust', 'dispose']
-    IF transaction.transactionType が未設定 OR validTypes に含まれない THEN
+    // 取引種別: 必須、TRANSACTION_TYPES のいずれか
+    typeOk = transactionType が ['receive', 'use', 'sell', 'adjust', 'dispose'] に含まれる
+    IF NOT typeOk THEN
         errors に追加: '取引種別が不正です（receive, use, sell, adjust, dispose）'
     END IF
 
-    // 数量: 必須、0以外の数値
-    IF transaction.quantity が null OR undefined THEN
+    // 数量: 必須、0以外の有限の数、安全な整数で |q| <= 999999、符号が種別に合う
+    q = transaction.quantity
+    IF q が null OR undefined THEN
         errors に追加: '数量は必須です'
-    ELSE IF Number(quantity) === 0 OR NaN THEN
+    ELSE IF typeof q !== 'number' OR 有限でない OR q === 0 THEN
         errors に追加: '数量は0以外の数値を入力してください'
+    ELSE IF NOT Number.isSafeInteger(q) OR |q| > MAX_QUANTITY(999999) THEN
+        errors に追加: '数量は999999以下の整数で入力してください'
+    ELSE IF typeOk AND NOT quantitySignMatches(transactionType, q) THEN
+        errors に追加: '数量の符号が取引種別に合いません'
     END IF
 
-    // 日付: 必須、YYYY-MM-DD 形式
+    // 日付: 必須、YYYY-MM-DD 形式で実在する日付
     IF transaction.date が falsy THEN
         errors に追加: '日付は必須です'
-    ELSE IF date が /^\d{4}-\d{2}-\d{2}$/ にマッチしない THEN
+    ELSE IF date が文字列でない OR /^\d{4}-\d{2}-\d{2}$/ に合わない THEN
         errors に追加: '日付はYYYY-MM-DD形式で入力してください'
+    ELSE IF NOT isValidDateString(date) THEN
+        errors に追加: '日付が存在しません'
+    END IF
+
+    // 使用期限: 任意、実在する日付
+    IF expiryDate が空でない AND NOT isValidDateString(expiryDate) THEN
+        errors に追加: '使用期限は実在する日付をYYYY-MM-DD形式で入力してください'
+    END IF
+
+    // ロット番号: 任意、50文字以内
+    IF lotNumber が空でない AND String(lotNumber).length > 50 THEN
+        errors に追加: 'ロット番号は50文字以内で入力してください'
+    END IF
+
+    // 単価: 任意、数（number 型）で 0〜999999999
+    IF unitCost が空でない AND (typeof unitCost !== 'number' OR 範囲外) THEN
+        errors に追加: '単価は0以上の数値を入力してください'
     END IF
 
     // 備考: 任意、1000文字以内
-    IF transaction.notes が null/undefined/空文字列 でない THEN
-        IF notes.length > 1000 THEN
-            errors に追加: '備考は1000文字以内で入力してください'
-        END IF
+    IF notes が空でない AND String(notes).length > 1000 THEN
+        errors に追加: '備考は1000文字以内で入力してください'
     END IF
 
     RETURN {valid: errors.length === 0, errors: errors}
+END FUNCTION
+
+FUNCTION quantitySignMatches(type, q)
+    receive          → q > 0
+    use/sell/dispose → q < 0
+    adjust           → q !== 0
 END FUNCTION
 ```
 
@@ -1059,92 +1220,228 @@ END FUNCTION
 |-----------|---------|-----|------|---------------|
 | productId | 必須 | string | 非空 | 商品IDは必須です |
 | transactionType | 必須 | string | receive/use/sell/adjust/dispose | 取引種別が不正です |
-| quantity | 必須 | number | !== 0、非NaN | 数量は必須です / 数量は0以外の数値を入力してください |
-| date | 必須 | string | YYYY-MM-DD 正規表現 | 日付は必須です / 日付はYYYY-MM-DD形式で入力してください |
+| quantity | 必須 | number | 0以外、安全な整数、\|q\| <= 999999、種別に合う符号 | 数量は必須です / 数量は0以外の数値を入力してください / 数量は999999以下の整数で入力してください / 数量の符号が取引種別に合いません |
+| date | 必須 | string | YYYY-MM-DD で実在する日付 | 日付は必須です / 日付はYYYY-MM-DD形式で入力してください / 日付が存在しません |
+| expiryDate | 任意 | string | 実在する日付 | 使用期限は実在する日付をYYYY-MM-DD形式で入力してください |
+| lotNumber | 任意 | string | <= 50文字 | ロット番号は50文字以内で入力してください |
+| unitCost | 任意 | number | 0〜999999999 | 単価は0以上の数値を入力してください |
 | notes | 任意 | string | <= 1000文字 | 備考は1000文字以内で入力してください |
 
-**注意**: 日付のバリデーションは正規表現による形式チェックのみ。`2026-13-45` のような無効な日付値も形式が合えば通過する。
+**符号の例**:
+
+| transactionType | quantity | 結果 |
+|----------------|----------|------|
+| receive | 10 | 有効 |
+| receive | -10 | 符号エラー |
+| use / sell / dispose | -10 | 有効 |
+| use / sell / dispose | 10 | 符号エラー |
+| adjust | 10 / -10 | 有効 |
+| 任意 | 1.5 | 整数エラー |
+| 任意 | `'10'`（文字列） | 数値エラー |
+
+`2026-13-45` や `2026-02-30` のように形式が合っても実在しない日付は「日付が存在しません」で拒否する。
 
 ---
 
-### 5.4 インポートデータ検証 (`validateImportData`)
+### 5.4 インポートデータ検証 (`validateImportData` / `checkImportFileSize`)
 
 **ファイル**: `local_app/tana.calc.js`
 
+インポートは全件・全項目を検証し、通ったときだけ「検証済みの新しいデータ」を返す。
+書き込みはこの戻り値だけを使い、ファイルから読んだオブジェクトは DB に入れない。
+
 **入力**:
-- `data`: Object — インポート用JSONデータ
+- `data`: Object — `JSON.parse` したインポートデータ
+- `options.existingProductIds`: string[] — DB にある商品の id（取引の参照先の確認に使う）
 
 **出力**:
-- `{valid: boolean, errors: string[]}` — 検証結果とエラーメッセージ配列
+- 失敗: `{valid: false, errors: string[]}`（エラーは先頭 5 件まで）
+- 成功: `{valid: true, errors: [], counts: {products, stock_transactions, inventory_counts, settings}, data: {appName: 'tana', products, stock_transactions, inventory_counts, settings}}`
+
+**上限**:
+
+| 対象 | 上限 | 確かめる場所 |
+|------|------|------------|
+| ファイルの大きさ | 50MB（`IMPORT_MAX_FILE_BYTES`） | `checkImportFileSize(file.size)`。`file.text()` で読む前に呼ぶ |
+| 商品 | 10000 件 | `IMPORT_MAX_COUNTS.products` |
+| 取引 | 200000 件 | `IMPORT_MAX_COUNTS.stock_transactions` |
+| 棚卸 | 1000 件 | `IMPORT_MAX_COUNTS.inventory_counts` |
+| 棚卸1件の品目 | 10000 件 | `MAX_COUNT_ITEMS` |
+| エラーの件数 | 5 件 | `IMPORT_MAX_ERRORS`。5 件たまったら以降の検証を打ち切る |
 
 **アルゴリズム**:
 ```
-FUNCTION validateImportData(data)
-    errors = []
+FUNCTION validateImportData(data, options)
+    IF data が null/undefined THEN RETURN {valid: false, errors: ['インポートデータが空です']}
+    IF data がプレーンなオブジェクトでない THEN RETURN {valid: false, errors: ['データ形式が不正です']}
 
-    IF data が falsy THEN
-        RETURN {valid: false, errors: ['インポートデータが空です']}
-    END IF
+    IF data.appName !== 'tana' THEN エラー 'appNameが"tana"ではありません'
+    FOR EACH key IN ['products', 'stock_transactions', 'inventory_counts']
+        配列でなければ エラー '<key>が配列ではありません'
+        上限を超えれば エラー '<key>が<上限>件を超えています'
+    END FOR
+    ここまでにエラーがあれば返す
 
-    // appName チェック
-    IF data.appName !== 'tana' THEN
-        errors に追加: 'appNameが"tana"ではありません'
-    END IF
+    // 1. 商品: スキーマで照合し、既知の項目だけを新しいオブジェクトへ写す
+    products = normalizeArray('products', PRODUCT_SCHEMA):
+        要素がオブジェクトでない → エラー
+        id が空 → 'products[i]にidがありません'
+        項目ごとの照合でエラー → 'products[i].<項目>: <理由>'
+        ファイル内で id が重複 → '…id: 同じファイルの中で重複しています'
+        有効な商品（isActive !== false）どうしで productCode が重複 → '…productCode: 同じファイルの中で重複しています'
 
-    // products チェック
-    IF data.products が配列でない THEN
-        errors に追加: 'productsが配列ではありません'
-    ELSE
-        FOR EACH product, index IN data.products
-            IF product.id が falsy THEN
-                errors に追加: 'products[{index}]にidがありません'
-            END IF
-        END FOR
-    END IF
+    // 2. 取引
+    knownProductIds = products の id ∪ options.existingProductIds
+    transactions = normalizeArray('stock_transactions', TRANSACTION_SCHEMA):
+        id 重複・項目エラーは商品と同じ
+        数量の符号が種別に合わない → '…quantity: 符号が取引種別に合いません'
+        productId が knownProductIds に無い → '…productId: ファイルにも既存のデータにも無い商品を指しています'
 
-    // stock_transactions チェック
-    IF data.stock_transactions が配列でない THEN
-        errors に追加: 'stock_transactionsが配列ではありません'
-    END IF
+    // 3. 棚卸
+    counts = normalizeArray('inventory_counts', COUNT_SCHEMA):
+        status が in_progress の2件目以降 → '…status: 進行中の棚卸は1件までです'
+        in_progress の品目の productId が knownProductIds に無い → '…items[k].productId: ファイルにも既存のデータにも無い商品を指しています'
+        （完了した棚卸は履歴なので、品目の商品が無くてもよい）
 
-    // inventory_counts チェック
-    IF data.inventory_counts が配列でない THEN
-        errors に追加: 'inventory_countsが配列ではありません'
-    END IF
+    // 4. 設定
+    settings = normalizeImportSettings(data.settings)
 
-    // settings チェック（存在する場合のみ）
-    IF data.settings が null/undefined でない THEN
-        IF settings が非オブジェクト OR 配列 THEN
-            errors に追加: 'settingsはオブジェクトである必要があります'
-        END IF
-    END IF
+    IF エラーがある THEN RETURN {valid: false, errors}
+    RETURN {valid: true, errors: [], counts, data: {appName: 'tana', products, stock_transactions, inventory_counts, settings}}
+END FUNCTION
 
-    RETURN {valid: errors.length === 0, errors: errors}
+FUNCTION normalizeBySchema(obj, schema)
+    value = {}
+    FOR EACH field IN schema のキー
+        raw = obj が field を自分のキーとして持てば obj[field]、それ以外 undefined
+        照合に通れば value[field] = 照合後の値（undefined なら入れない）
+    END FOR
+    // schema に無いキー（__proto__ や未知の項目）は value に写らない
 END FUNCTION
 ```
 
-**期待されるインポートデータ構造**:
-```json
-{
-    "appName": "tana",
-    "products": [
-        {"id": "xxx", "name": "...", ...}
-    ],
-    "stock_transactions": [...],
-    "inventory_counts": [...],
-    "settings": {}              // 任意（null/undefined も可）
-}
+**項目の照合規則**（`checkImportValue`）:
+
+| 種類 | 規則 |
+|------|------|
+| id | 文字列で `/^[A-Za-z0-9_-]{1,64}$/` |
+| 文字列 | 文字列で上限文字数以内。必須なら空白だけは不可 |
+| 日付 | YYYY-MM-DD で実在する日付 |
+| 日時 | `YYYY-MM-DDTHH:MM[:SS[.ffffff]][Z or ±HH:MM]` で `Date.parse` できる |
+| 整数 | number 型の安全な整数で範囲内 |
+| 数 | number 型の有限の数で範囲内 |
+| 真偽値 | boolean 型 |
+| 列挙 | 決められた値のいずれか |
+
+任意の項目は `undefined`・`null`（文字列以外は空文字列も）を「値なし」として通す。
+
+**スキーマ**:
+
+| 対象 | 項目と規則 |
+|------|----------|
+| 商品 | `id`(id 必須)・`productCode`(50)・`name`(100 必須)・`nameKana`(100)・`janCode`(validateJanCode)・`category`(consumable/retail 必須)・`unit`(20)・`defaultPrice`/`costPrice`(数 0〜999999999)・`minStock`(整数 0〜999999)・`trackExpiry`(真偽値)・`expiryAlertDays`(整数 0〜3650)・`supplier`(100)・`notes`(1000)・`photo`(isSafePhotoDataUrl)・`isActive`(真偽値)・`createdAt`/`updatedAt`(日時) |
+| 取引 | `id`(id 必須)・`productId`(id 必須)・`transactionType`(5種別 必須)・`quantity`(整数 -999999〜999999 必須)・`date`(日付 必須)・`lotNumber`(50)・`expiryDate`(日付)・`unitCost`(数 0〜999999999)・`notes`(1000)・`countId`(id 任意)・`createdAt`(日時) |
+| 棚卸 | `id`(id 必須)・`countDate`(日付 必須)・`status`(in_progress/completed 必須)・`items`(配列、10000件まで)・`createdAt`/`completedAt`(日時) |
+| 棚卸の品目 | `productId`(id 必須)・`productName`(100)・`productCode`(50)・`photo`・`unit`(20)・`systemQuantity`(整数 ±999999000)・`actualQuantity`(整数 0〜999999、無ければ null)・`status`(uncounted/counted) |
+
+`varianceReport` はスキーマに無いので取り込まない。完了した棚卸は書き込み時に作り直す（`writeImportTx`）。
+
+**設定の照合**（`normalizeImportSettings`）:
+
+設定の形式は、オブジェクト（`{キー: 値}`）と旧形式の配列（`[{id, value}]`）のどちらでもよい。
+
+| キー | 照合 |
+|------|------|
+| `business_info` | `businessName`/`contactName`(200)・`zipCode`(20)・`address`(300)・`phone`(50) |
+| `clinic_info`（旧形式） | `clinicName`/`ownerName`(200)・`zipCode`(20)・`address`(300)・`phone`(50) |
+| `inventory_settings` | `lowStockThreshold`(整数 0〜999999)・`expiryWarningDays`(整数 0〜3650)・`scanSoundEnabled`(真偽値)・`defaultTransactionType`(receive/use/sell) |
+| `notification_enabled` | 真偽値 |
+| 上記以外（`last_export_time`・`notification_hash`・`app_initialized`・`__proto__` など） | 読み飛ばす（エラーにもしない） |
+
+決まったキーの値が形に合わないときはエラーにする。
+
+**書き込み時の再確認**（`writeImportTx`、`script.js`）:
+
+検証から書き込みまでの間に確認ダイアログが入るので、DB の状態は変わりうる。
+そこで書き込みは4ストアにまたがる1トランザクションで行い、その中で既存の商品と棚卸を読み直して次を確かめる。
+
+| 確かめること | 不可のとき |
+|------------|----------|
+| 取引の `productId` が、書き込む商品か既存の商品にある | 取り消して何も書かない |
+| 進行中の棚卸が、既存（ファイルで上書きされないもの）とファイルの合計で1件以下 | 取り消して何も書かない |
+| 取り込む進行中の棚卸の品目の `productId` が、書き込む商品か既存の商品にある | 取り消して何も書かない |
+| 既存の有効な商品（ファイルで上書きされないもの）と商品コードが重なる、ファイルの有効な商品 | 既存とファイルの全コードの P-NNNN 最大値＋1 から順に振り直す（P-9999 を超えるなら取り消す） |
+
+振り直した件数と先頭3件の「旧→新」は、完了のトーストに出す。振り直した商品を指す棚卸の品目（`items[].productCode`）も、商品 id で突き合わせて新しいコードで書く。
+同じ id のデータは上書き（`put`）で、完了した棚卸は `buildVarianceReport` で `varianceReport` を作り直してから書く。
+
+---
+
+### 5.5 画面の入力の変換 (`parseQuantityInput` / `parseAmountInput`)
+
+**ファイル**: `local_app/tana.calc.js`
+
+入出庫フォームとテンキーの文字列を、丸めずに整数へ変換する。
+
+```
+FUNCTION parseQuantityInput(str, opts)
+    t = String(str OR '').trim()
+    IF t が /^\d+$/ に合わない THEN エラー '数量は1以上の整数で入力してください'（allowZero なら 0以上）
+    n = Number(t)
+    IF n が安全な整数でない OR n > 999999 THEN エラー '数量は999999以下で入力してください'
+    IF n === 0 AND NOT opts.allowZero THEN エラー '数量は1以上の整数で入力してください'
+    RETURN {value: n}
+END FUNCTION
+
+FUNCTION parseAmountInput(str)
+    t = String(str OR '').trim()
+    IF t === '' THEN RETURN {value: null}
+    IF t が /^\d+$/ に合わない THEN エラー '単価は0以上の整数（円）で入力してください'
+    n = Number(t)
+    IF n が安全な整数でない OR n > 999999999 THEN エラー '単価は999999999円以下で入力してください'
+    RETURN {value: n}
+END FUNCTION
 ```
 
-**検証ルール一覧**:
+| 入力 | parseQuantityInput | 理由 |
+|------|-------------------|------|
+| `"5"` | 5 | |
+| `"1.9"` | エラー | 小数点を含む（1 に丸めない） |
+| `"1e3"` | エラー | 指数表記（1000 にしない） |
+| `"9999999"` | エラー | 上限超過 |
+| `"-1"` / `""` | エラー | 数字以外・空 |
+| `"0"` | エラー（allowZero なら 0） | テンキーだけ 0 を許す |
 
-| フィールド | 必須 | 型 | 制約 | エラーメッセージ |
-|-----------|------|-----|------|---------------|
-| appName | 必須 | string | === 'tana' | appNameが"tana"ではありません |
-| products | 必須 | Array | 各要素に id が必要 | productsが配列ではありません / products[N]にidがありません |
-| stock_transactions | 必須 | Array | - | stock_transactionsが配列ではありません |
-| inventory_counts | 必須 | Array | - | inventory_countsが配列ではありません |
-| settings | 任意 | Object | 配列不可 | settingsはオブジェクトである必要があります |
+---
+
+### 5.6 写真・在庫設定の正規化 (`isSafePhotoDataUrl` / `normalizeInventorySettings`)
+
+**ファイル**: `local_app/tana.calc.js`
+
+```
+FUNCTION isSafePhotoDataUrl(photo)
+    RETURN photo が文字列
+       AND photo.length <= 2 * 1024 * 1024
+       AND photo が /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/ に合う
+END FUNCTION
+```
+
+外部 URL・SVG・引用符を含む文字列は通らない。
+画面は、この関数を通った写真だけを `img.src` のプロパティで入れる。
+
+```
+FUNCTION normalizeInventorySettings(raw)
+    s = raw がプレーンなオブジェクトなら raw、それ以外 {}
+    RETURN {
+        lowStockThreshold:      0〜999999 の整数なら その値、それ以外 0
+        expiryWarningDays:      0〜3650 の整数なら その値、それ以外 30
+        scanSoundEnabled:       s.scanSoundEnabled !== false
+        defaultTransactionType: receive/use/sell のいずれかなら その値、それ以外 'receive'
+    }
+END FUNCTION
+```
+
+壊れた設定が保存されていても、入出庫の画面や期限の判定がその値で壊れないようにするための関数である。
 
 ---
 
@@ -1164,15 +1461,10 @@ END FUNCTION
 **アルゴリズム**:
 ```
 FUNCTION generateProductCode(existingCodes)
-    // 既存コードがない場合は初番
-    IF existingCodes が配列でない OR 空配列 THEN
-        RETURN "P-0001"
-    END IF
-
-    // 既存コードから最大番号を取得
+    // 既存コードから最大番号を1回の走査で求める（配列でなければ 0 のまま）
     maxNum = 0
     FOR EACH code IN existingCodes
-        match = String(code) を /^P-(\d{4})$/ でマッチ
+        match = code が文字列なら /^P-(\d{4})$/ でマッチ（文字列以外は数えない）
         IF match が成功 THEN
             num = match[1] の数値
             IF num > maxNum THEN
@@ -1217,17 +1509,24 @@ END FUNCTION
 | `["P-0001", "invalid"]` | `"P-0002"` | 正規表現にマッチしないコードは無視 |
 | `["P-9999"]` | Error | 上限超過 |
 | `["p-0001"]` | `"P-0001"` | 大文字小文字区別あり、`/^P-/` にマッチしない |
+| `["P-0001", "P-00001", "P-1"]` | `"P-0002"` | 4桁ちょうどでない P- のコードも数えない |
+
+**画面での使い方**（`openProductForm`）:
+- 新規登録のフォームを開いたとき、削除済みを含む全商品のコードを渡して1回だけ求め、商品コード欄に入れる
+- P-9999 を超えるときは欄を空のままにし、「商品コードが上限（P-9999）に達しました。商品コードを入力してください」とトーストで知らせる
+- 以前の画面は `'P' + Date.now()` の下8桁を入れていたが、この関数の結果に改めた。欠番は埋めない
+- インポートで商品コードが重なったときの振り直し（5.4）も、同じく P-NNNN の最大値＋1 から振る
 
 ---
 
 ## 7. フォーマットアルゴリズム
 
-### 7.1 日付フォーマット (`formatDate`)
+### 7.1 日付フォーマット (`formatDate` / `formatLocalDate`)
 
 **ファイル**: `local_app/tana.calc.js`
 
 **入力**:
-- `dateStr`: string — 日付文字列（任意の JavaScript Date パース可能な形式）
+- `dateStr`: string|Date — `YYYY-MM-DD`、日時の文字列、または Date
 
 **出力**:
 - `string` — `"YYYY/MM/DD"` 形式の日付文字列、または `"---"`（無効な場合）
@@ -1239,29 +1538,36 @@ FUNCTION formatDate(dateStr)
         RETURN "---"
     END IF
 
-    d = new Date(dateStr)
-    IF d が無効な日付 THEN
+    IF dateStr が Date THEN
+        d = dateStr
+    ELSE
+        d = parseDateOnly(dateStr)                 // YYYY-MM-DD は地方時の0時として読む
+        IF d が null AND dateStr が YYYY-MM-DD の形でない THEN
+            d = new Date(dateStr)                  // 日時の文字列など
+        END IF
+    END IF
+    IF d が null OR 無効な日付 THEN
         RETURN "---"
     END IF
 
-    year  = d.getFullYear()
-    month = d.getMonth() + 1    // 0始まりのため +1
-    day   = d.getDate()
+    RETURN formatLocalDate(d) の "-" を "/" に置き換えたもの
+END FUNCTION
 
-    // 月・日を 2 桁ゼロ埋め
-    IF month が 1桁 THEN month = "0" + month
-    IF day が 1桁 THEN day = "0" + day
-
-    RETURN year + "/" + month + "/" + day
+FUNCTION formatLocalDate(date)
+    地方時の getFullYear / getMonth+1 / getDate を "YYYY-MM-DD" にする（toISOString は UTC なので使わない）
 END FUNCTION
 ```
+
+`new Date('2026-01-01')` は UTC の0時と解釈され、UTC より西のタイムゾーンでは 2025/12/31 と表示される。
+日付だけの文字列を `parseDateOnly` で地方時として読むのは、このずれを避けるためである。
 
 **変換例**:
 | 入力 | 出力 | 理由 |
 |------|------|------|
-| `"2026-03-05"` | `"2026/03/05"` | 正常変換 |
+| `"2026-03-05"` | `"2026/03/05"` | 地方時の日付として読む（どのタイムゾーンでも同じ） |
 | `"2026-12-25"` | `"2026/12/25"` | 正常変換 |
 | `"2026-01-01T15:30:00"` | `"2026/01/01"` | 時刻部分は無視 |
+| `"2026-02-30"` | `"---"` | 形は合うが実在しない日付 |
 | `null` | `"---"` | falsy |
 | `""` | `"---"` | falsy（空文字列） |
 | `"invalid"` | `"---"` | Date パース失敗 |
@@ -1558,13 +1864,8 @@ FUNCTION buildStockSummaryReport(products, transactions)
         RETURN []
     END IF
 
-    // transactions から stockMap を内部構築
-    stockMap = {}
-    IF transactions が配列 THEN
-        FOR EACH tx IN transactions
-            stockMap[tx.productId] += tx.quantity  // 初期値 0
-        END FOR
-    END IF
+    // transactions から stockMap を内部構築（1.1 の buildStockMap。符号つきの合計）
+    stockMap = buildStockMap(transactions)
 
     RETURN products.map:
         currentStock = stockMap[product.id] が存在すれば その値、なければ 0
@@ -1587,7 +1888,7 @@ END FUNCTION
 
 入力:
 - products: `[{id: "P-0001", name: "シャンプーA", productCode: "P-0001", category: "retail", unit: "本", minStock: 5}]`
-- transactions: `[{productId: "P-0001", quantity: 20}, {productId: "P-0001", quantity: -5}]`
+- transactions: `[{productId: "P-0001", transactionType: "receive", quantity: 20}, {productId: "P-0001", transactionType: "use", quantity: -5}]`
 
 出力:
 ```json
@@ -1697,60 +1998,71 @@ END FUNCTION
 
 **入力**:
 - `transactions`: Array — 全取引履歴配列
-- `products`: Array — 商品マスタ配列
+- `products`: Array — 商品マスタ配列（画面からは有効な商品だけを渡す）
+- `refDate`: Date|string — 基準日（省略時は今日）
+- `defaultAlertDays`: number — 在庫設定の `expiryWarningDays`
 
 **出力**:
 - `Array<{productId, productName, lotNumber, expiryDate, quantity, daysUntil, status}>`
-  - `status`: `'expired'`（期限切れ）、`'critical'`（30日以内）、`'warning'`（alertDays以内）、`'normal'`
+  - `status`: `'expired'`（期限日 < 基準日）、`'warning'`（0 <= 残日数 <= アラート日数）、`'normal'`（それ以外）
 
 **アルゴリズム**:
 ```
-FUNCTION buildExpiryReport(transactions, products)
+FUNCTION buildExpiryReport(transactions, products, refDate, defaultAlertDays)
     IF transactions が配列でない OR products が配列でない THEN
         RETURN []
     END IF
+    ref = refDate 省略時は new Date()
 
-    // trackExpiry が有効な商品のみ対象
-    expiryProducts = products.filter(p => p.trackExpiry)
-    productMap = expiryProducts を productId でマップ化
+    // trackExpiry が真の商品だけを対象にする（プロトタイプを持たない辞書）
+    productMap = products のうち trackExpiry が真で id が文字列のもの
 
-    // transactions からロット別在庫を内部構築
-    lotMap = {}
-    FOR EACH tx IN transactions
-        IF productMap[tx.productId] が存在しない OR tx.lotNumber が空 OR tx.expiryDate が空 THEN
-            CONTINUE
-        END IF
-        key = tx.productId + '|' + tx.lotNumber
-        lotMap[key].quantity += tx.quantity  // 初期値 0、expiryDate も保持
+    // 対象商品の取引から、FEFO で割り当てた後のロット残量を求める
+    lotMap = buildLotBalanceMap(transactions のうち productId が productMap にあるもの)
+
+    rows = []
+    FOR EACH (pid, lots) IN lotMap
+        p = productMap[pid]
+        alertDays = resolveExpiryAlertDays(p, defaultAlertDays)       // 商品 → 在庫設定 → 30
+        FOR EACH lot IN lots                                           // 残量が正のロットだけが入っている
+            IF lot.expiryDate が空 THEN CONTINUE                       // 期限なしのロットは載せない
+            status = getExpiryStatus(lot.expiryDate, alertDays, ref)
+            rows に追加:
+                productId:   pid
+                productName: p.name OR ''
+                lotNumber:   lot.lotNumber
+                expiryDate:  lot.expiryDate
+                quantity:    lot.quantity
+                daysUntil:   daysUntilExpiry(lot.expiryDate, ref)
+                status:      status === 'ok' なら 'normal'、それ以外 status
+        END FOR
     END FOR
 
-    today = formatDate(new Date())
-
-    // 在庫が正のロットのみ返却
-    RETURN lotMap の全エントリ
-        .filter(lot => lot.quantity > 0)
-        .map:
-            p = productMap[lot.productId]
-            daysUntil = ceil((new Date(lot.expiryDate) - new Date(today)) / 86400000)
-            alertDays = Number(p.expiryAlertDays) OR 30
-
-            status = daysUntil <= 0 なら 'expired'、
-                     daysUntil <= 30 なら 'critical'、
-                     daysUntil <= alertDays なら 'warning'、
-                     それ以外 'normal'
-
-            productId:   lot.productId
-            productName: p.name OR ''
-            lotNumber:   lot.lotNumber
-            expiryDate:  lot.expiryDate
-            quantity:    lot.quantity
-            daysUntil:   daysUntil
-            status:      status
-        .sort(daysUntil 昇順)
+    RETURN rows を daysUntil の昇順、同じなら productName の順で並べたもの
 END FUNCTION
 ```
 
-**注意**: `getExpiryAlerts` と異なり、ステータスが `"normal"` のロットも含めて在庫が正の全ロットを返却する。結果は `daysUntil` 昇順でソートされる。
+**計算例** (基準日: 2026-03-10、商品のアラート日数: 7):
+
+| # | 日付 | 取引種別 | 数量 | ロット | 使用期限 |
+|---|------|---------|------|-------|---------|
+| 1 | 2026-01-01 | receive | 10 | L1 | 2026-03-15 |
+| 2 | 2026-01-01 | receive | 5 | L2 | 2026-04-30 |
+| 3 | 2026-01-02 | use | -10 | （指定なし） | - |
+
+FEFO で #3 の 10 は L1 から減り、L1 は使い切る。
+
+| lotNumber | expiryDate | quantity | daysUntil | status |
+|-----------|-----------|----------|-----------|--------|
+| L2 | 2026-04-30 | 5 | 51 | normal |
+
+（L1 は残量 0 なので載らない。以前の版はロット番号ごとの数量の合計を見ていたので、ロットを指定しない使用では L1 が残り続けた。）
+
+**注意**:
+- `getExpiryAlerts` と異なり、`normal` のロットも含め、残量が正で期限のある全ロットを返す
+- 固定30日の `critical`（期限間近）は廃止した。状態は `normal` / `warning` / `expired` の3つ
+- 期限日の当日は `warning`（アラート日数 0 でも同じ）。`daysUntil` は 0
+- 画面（`loadExpiryReport`）は行の `tr` に `expiry-row-<status>`、状態の表示に `expiry-<status>-badge` のクラスを付ける。バッジ用の `.expiry-*` を `tr` に付けると行が `inline-block` になって崩れるため、行とバッジでクラスを分けている
 
 ---
 
@@ -1857,6 +2169,9 @@ FUNCTION handlePhotoInput(event)
     IF file が存在しない THEN
         RETURN
     END IF
+    IF file.type が image/ で始まらない THEN
+        トースト「画像ファイルを選んでください」; RETURN
+    END IF
 
     // 1. ファイルを FileReader で読み込み
     reader = new FileReader()
@@ -1890,9 +2205,12 @@ FUNCTION handlePhotoInput(event)
             // JPEG 品質 0.6 で圧縮
             compressed = canvas.toDataURL('image/jpeg', 0.6)
 
-            // 4. プレビュー表示
-            preview 要素に compressed を設定
-            クリアボタンを表示
+            // 4. プレビュー表示（setPhotoPreview）
+            isSafePhotoDataUrl(compressed) が真なら preview.src に入れ、クリアボタンを表示
+            偽なら写真なしとして扱う
+
+        img.onerror:
+            トースト「画像を読み込めませんでした」
 END FUNCTION
 ```
 
@@ -1962,39 +2280,61 @@ part2 = Math.random() → 0.7382... → "0.7382...".toString(36) → "0.q8f..." 
 
 | # | 関数名 | セクション | 依存する関数 |
 |---|-------|----------|------------|
-| 1 | `calculateCurrentStock` | 1.1 | なし |
-| 2 | `calculateStockByLot` | 1.2 | なし |
-| 3 | `calculateStockValue` | 1.3 | `calculateCurrentStock` |
-| 4 | `getExpiryStatus` | 2.1 | なし |
-| 5 | `getExpiringItems` | 2.2 | `getExpiryStatus` |
-| 6 | `sortByExpiry` | 2.3 | なし |
-| 7 | `calculateVariance` | 3.1 | なし |
-| 8 | `generateVarianceReport` | 3.2 | `calculateVariance` |
-| 9 | `buildAdjustmentTransactions` | 3.3 | `calculateVariance` |
-| 10 | `getLowStockAlerts` | 4.1 | なし |
-| 11 | `getExpiryAlerts` | 4.2 | `getExpiryStatus` |
-| 12 | `validateJanCode` | 5.1 | なし |
-| 13 | `validateProduct` | 5.2 | `validateJanCode` |
-| 14 | `validateTransaction` | 5.3 | なし |
-| 15 | `validateImportData` | 5.4 | なし |
-| 16 | `generateProductCode` | 6.1 | なし |
-| 17 | `formatDate` | 7.1 | なし |
-| 18 | `formatCurrency` | 7.2 | なし |
-| 19 | `escapeHtml` | 7.3 | なし |
-| 20 | `searchProducts` | 8.1 | なし |
-| 21 | `sortProducts` | 8.2 | なし |
-| 22 | `filterByCategory` | 8.3 | なし |
-| 23 | `buildStockSummaryReport` | 9.1 | なし |
-| 24 | `buildTransactionReport` | 9.2 | なし |
-| 25 | `buildExpiryReport` | 9.3 | `getExpiryStatus` |
-| 26 | `buildVarianceReport` | 9.4 | `generateVarianceReport` → `calculateVariance` |
+| 1 | `quantityOf` | 1.1 | なし |
+| 2 | `calculateCurrentStock` | 1.1 | `quantityOf` |
+| 3 | `buildStockMap` | 1.1 | `quantityOf` |
+| 4 | `calculateLotBalances` | 1.2 | `quantityOf`, `isValidDateString` |
+| 5 | `calculateStockByLot` | 1.2 | `calculateLotBalances` |
+| 6 | `buildLotBalanceMap` | 1.2 | `calculateLotBalances` |
+| 7 | `calculateStockValue` | 1.3 | `calculateCurrentStock`, `quantityOf` |
+| 8 | `parseDateOnly` | 2.1 | なし |
+| 9 | `isValidDateString` | 2.1 | `parseDateOnly` |
+| 10 | `formatLocalDate` | 7.1 | なし |
+| 11 | `daysUntilExpiry` | 2.1 | `toDayNumber`（非公開）→ `parseDateOnly` |
+| 12 | `resolveExpiryAlertDays` | 2.1 | なし |
+| 13 | `getExpiryStatus` | 2.1 | `daysUntilExpiry` |
+| 14 | `getExpiringItems` | 2.2 | `getExpiryStatus` |
+| 15 | `sortByExpiry` | 2.3 | なし |
+| 16 | `calculateVariance` | 3.1 | なし |
+| 17 | `generateVarianceReport` | 3.2 | `calculateVariance` |
+| 18 | `buildAdjustmentTransactions` | 3.3 | `calculateVariance` |
+| 19 | `getLowStockAlerts` | 4.1 | なし |
+| 20 | `getExpiryAlerts` | 4.2 | `resolveExpiryAlertDays`, `getExpiryStatus`, `daysUntilExpiry` |
+| 21 | `validateJanCode` | 5.1 | なし |
+| 22 | `validateProduct` | 5.2 | `validateJanCode` |
+| 23 | `validateTransaction` | 5.3 | `quantitySignMatches`（非公開）, `isValidDateString` |
+| 24 | `checkImportFileSize` | 5.4 | なし |
+| 25 | `validateImportData` | 5.4 | `normalizeBySchema`・`normalizeImportSettings`（非公開）, `validateJanCode`, `isSafePhotoDataUrl`, `isValidDateString` |
+| 26 | `parseQuantityInput` | 5.5 | なし |
+| 27 | `parseAmountInput` | 5.5 | なし |
+| 28 | `isSafePhotoDataUrl` | 5.6 | なし |
+| 29 | `normalizeInventorySettings` | 5.6 | なし |
+| 30 | `generateProductCode` | 6.1 | なし |
+| 31 | `formatDate` | 7.1 | `parseDateOnly`, `formatLocalDate` |
+| 32 | `formatCurrency` | 7.2 | なし |
+| 33 | `escapeHtml` | 7.3 | なし |
+| 34 | `searchProducts` | 8.1 | なし |
+| 35 | `sortProducts` | 8.2 | なし |
+| 36 | `filterByCategory` | 8.3 | なし |
+| 37 | `buildStockSummaryReport` | 9.1 | `buildStockMap` |
+| 38 | `buildTransactionReport` | 9.2 | なし |
+| 39 | `buildExpiryReport` | 9.3 | `buildLotBalanceMap`, `resolveExpiryAlertDays`, `getExpiryStatus`, `daysUntilExpiry` |
+| 40 | `buildVarianceReport` | 9.4 | `generateVarianceReport` → `calculateVariance` |
+| 41 | `getCategoryLabel` | - | なし |
+
+定数として `TRANSACTION_TYPES`・`FORM_TRANSACTION_TYPES`・`OUTGOING_TYPES`・`MAX_QUANTITY`(999999)・`MAX_AMOUNT`(999999999)・`MAX_EXPIRY_ALERT_DAYS`(3650)・`DEFAULT_EXPIRY_ALERT_DAYS`(30)・`IMPORT_MAX_FILE_BYTES`(50MB)・`IMPORT_MAX_COUNTS` もエクスポートする。
 
 ### script.js ユーティリティ関数
 
 | # | 関数名 | セクション | 依存する関数 |
 |---|-------|----------|------------|
 | 1 | `generateId` | 11 | なし |
-| 2 | `handlePhotoInput` | 10 | なし（DOM操作のみ） |
+| 2 | `handlePhotoInput` | 10 | `setPhotoPreview` → `isSafePhotoDataUrl` |
+| 3 | `completeCount` / `applyCountCompletion` | 3.4 | `runWriteTx`, `buildStockMap`, `buildVarianceReport` |
+| 4 | `writeImportTx` / `applyImport` | 5.4 | `runWriteTx`, `buildVarianceReport` |
+| 5 | `runWriteTx` | - | なし（IndexedDB の読み書きトランザクションを1つ開き、`ctx.guard` / `ctx.abort` で確認と取り消しを行う） |
+| 6 | `runExclusive` | - | なし（同じキーの操作を同時に1つだけ走らせ、処理中はボタンを無効にする） |
+| 7 | `beginRender` | - | なし（一覧ごとの描画の世代。古い描画の結果で上書きしない） |
 
 ---
 
