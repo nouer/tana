@@ -1421,6 +1421,25 @@ describe('13. インポートの全件検証（V3）', () => {
         expect(TanaCalc.validateSettingValue('business_info', { phone: '0'.repeat(51) }).valid).toBe(false);
     });
 
+    test('UT-IMP-106f: 既存の取引と取り込む取引を合わせた商品ごとの在庫が上限を超えたら見つける（R2-1）', () => {
+        const MAX = TanaCalc.MAX_STOCK;
+        const t = (id, productId, quantity, type) => ({ id, productId, quantity, transactionType: type || 'adjust' });
+        // ファイルの中だけで超える（許される調整2件）
+        expect(TanaCalc.findStockOverflow([], [t('a', 'p1', TanaCalc.MAX_ADJUST_QUANTITY), t('b', 'p1', TanaCalc.MAX_ADJUST_QUANTITY)]))
+            .toEqual({ productId: 'p1', stock: 2 * TanaCalc.MAX_ADJUST_QUANTITY });
+        // 既存と合わせて超える
+        expect(TanaCalc.findStockOverflow([t('e1', 'p1', MAX)], [t('n1', 'p1', 1, 'receive')])).toEqual({ productId: 'p1', stock: MAX + 1 });
+        // 負の側も見る
+        expect(TanaCalc.findStockOverflow([t('e1', 'p1', -MAX)], [t('n1', 'p1', -1, 'use')])).toEqual({ productId: 'p1', stock: -MAX - 1 });
+        // 同じ id は上書き（既存の分は数えない）
+        expect(TanaCalc.findStockOverflow([t('e1', 'p1', MAX)], [t('e1', 'p1', 5)])).toBeNull();
+        // skipExisting では同じ id の既存が残る
+        expect(TanaCalc.findStockOverflow([t('e1', 'p1', MAX)], [t('e1', 'p1', -5), t('n1', 'p1', 1, 'receive')], { skipExisting: true }))
+            .toEqual({ productId: 'p1', stock: MAX + 1 });
+        // ちょうど上限は通す。ほかの商品は合わせない
+        expect(TanaCalc.findStockOverflow([t('e1', 'p1', MAX - 1)], [t('n1', 'p1', 1, 'receive'), t('n2', 'p2', 1, 'receive')])).toBeNull();
+    });
+
     test('UT-IMP-107: 商品の型・写真・名前・カテゴリを検証する', () => {
         const bad = [
             product({ name: '' }), product({ name: 42 }), product({ category: 'food' }),

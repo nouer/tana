@@ -1195,6 +1195,78 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         }
     });
 
+    test('BUG-028: 取り込みで、既存と合わせた在庫が上限を超えるなら全体を取り消す（R2-1）', async () => {
+        const MAX_STOCK = 999999000;
+        const MAX_ADJUST = MAX_STOCK + 999999;
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'ov1', productCode: 'OV-1', name: '上限ぎりぎり' })]);
+        await dbPut('stock_transactions', [T({ id: 'ov-base', productId: 'ov1', transactionType: 'adjust', quantity: MAX_STOCK })]);
+        await reload();
+        const before = await dbCounts();
+        // 既存と合わせて超える（ファイル単体は正しい）
+        const merged = writeTmp('overflow-merged.json', fileOf({ stock_transactions: [T({ id: 'ov-n1', productId: 'ov1', quantity: 1 })] }));
+        expect(await importFile(merged)).toMatch(/インポートエラー: 在庫が上限/);
+        // ファイルの中だけで超える（許される調整2件。別の商品も入れて、全体が取り消されることを見る）
+        const inFile = writeTmp('overflow-infile.json', fileOf({
+            products: [P({ id: 'ov2', productCode: 'OV-2', name: '調整2件' }), P({ id: 'ov3', productCode: 'OV-3', name: '巻き添え' })],
+            stock_transactions: [
+                T({ id: 'ov-a', productId: 'ov2', transactionType: 'adjust', quantity: MAX_ADJUST }),
+                T({ id: 'ov-b', productId: 'ov2', transactionType: 'adjust', quantity: MAX_ADJUST }),
+                T({ id: 'ov-c', productId: 'ov3', quantity: 3 }),
+            ],
+        }));
+        expect(await importFile(inFile)).toMatch(/インポートエラー: 在庫が上限/);
+        expect(await dbCounts()).toEqual(before);
+        expect(await stockOf('ov1')).toBe(MAX_STOCK);
+    });
+
+    test('BUG-029: 上限の手前で2つのタブから同時に入庫しても、在庫は上限を超えない（R2-2）', async () => {
+        const MAX_STOCK = 999999000;
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'cc1', productCode: 'CC-1', name: '同時入庫' })]);
+        await dbPut('stock_transactions', [T({ id: 'cc-base', productId: 'cc1', transactionType: 'adjust', quantity: MAX_STOCK - 1 })]);
+        await reload();
+        const openTab = async () => {
+            const p = await context.newPage();
+            p.setDefaultTimeout(20000);
+            await p.evaluateOnNewDocument(() => { window.open = () => null; });
+            await p.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+            await p.waitForFunction(() => window.appReady === true, { polling: 100 });
+            await p.evaluate(() => switchTab('transactions'));
+            await p.waitForFunction(() => [...document.getElementById('receive-product').options].some(o => o.value === 'cc1'), { polling: 100 });
+            await p.select('#receive-product', 'cc1');
+            await p.$eval('#receive-quantity', el => { el.value = '1'; });
+            await p.evaluate(() => { document.getElementById('toast-text').textContent = ''; });
+            return p;
+        };
+        const tabs = [await openTab(), await openTab()];
+        // 3つ目のタブで取引のストアを握り、2つの保存の読み出しを同じ時点まで待たせる
+        const holding = page.evaluate(() => new Promise((resolve, reject) => {
+            const req = indexedDB.open('TanaDB');
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+                const tx = req.result.transaction('stock_transactions', 'readwrite');
+                const store = tx.objectStore('stock_transactions');
+                const until = Date.now() + 1500;
+                const spin = () => { if (Date.now() < until) store.get('cc-base').onsuccess = spin; };
+                spin();
+                tx.oncomplete = () => { req.result.close(); resolve(); };
+            };
+        }));
+        await sleep(100);
+        await Promise.all(tabs.map(p => p.evaluate(() => document.getElementById('save-receive-btn').click())));
+        await holding;
+        const texts = [];
+        for (const p of tabs) {
+            await p.waitForFunction(() => document.getElementById('toast-text').textContent !== '', { polling: 50 });
+            texts.push(await p.$eval('#toast-text', el => el.textContent));
+        }
+        for (const p of tabs) await p.close();
+        expect(await stockOf('cc1')).toBe(MAX_STOCK);
+        expect(texts.filter(t => /記録しました/.test(t))).toHaveLength(1);
+        expect(texts.filter(t => /在庫が上限/.test(t))).toHaveLength(1);
+    });
+
     test('BUG-019: 商品の検索を素早く打ち替えても、最後の条件の一覧になる（⑦）', async () => {
         await openFreshPage();
         await clickTab('products');

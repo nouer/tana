@@ -1040,6 +1040,35 @@ function validateCountCompletion(completed, adjustTransactions) {
     return null;
 }
 
+/**
+ * 既存の取引に取り込む取引を重ねたとき、商品ごとの在庫が ±MAX_STOCK を超えるものを探す
+ * 同じ id は取り込む側で上書きする。options.skipExisting なら既存の側が残る（サンプルの読み込み）
+ * @param {object[]} existingTransactions
+ * @param {object[]} importedTransactions
+ * @param {object} [options] - {skipExisting: boolean}
+ * @returns {{productId: string, stock: number}|null} 最初に見つかった超過。無ければ null
+ */
+function findStockOverflow(existingTransactions, importedTransactions, options) {
+    var skipExisting = !!(options && options.skipExisting);
+    var byId = new Map();
+    existingTransactions.forEach(function (t) { byId.set(t.id, t); });
+    importedTransactions.forEach(function (t) {
+        if (skipExisting && byId.has(t.id)) return;
+        byId.set(t.id, t);
+    });
+    var touched = new Set(importedTransactions.map(function (t) { return t.productId; }));
+    var stock = new Map();
+    byId.forEach(function (t) {
+        if (!touched.has(t.productId)) return;
+        stock.set(t.productId, (stock.get(t.productId) || 0) + (Number(t.quantity) || 0));
+    });
+    var found = null;
+    stock.forEach(function (value, productId) {
+        if (!found && Math.abs(value) > MAX_STOCK) found = { productId: productId, stock: value };
+    });
+    return found;
+}
+
 function normalizeImportSettings(raw, push) {
     var out = {};
     if (raw === undefined || raw === null) return out;
@@ -1552,6 +1581,7 @@ var TanaCalcExports = {
     normalizeInventorySettings: normalizeInventorySettings,
     validateSettingValue: validateSettingValue,
     validateCountCompletion: validateCountCompletion,
+    findStockOverflow: findStockOverflow,
     MAX_STOCK: MAX_STOCK,
     MAX_ADJUST_QUANTITY: MAX_ADJUST_QUANTITY,
     checkImportFileSize: checkImportFileSize,

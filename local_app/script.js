@@ -1287,9 +1287,13 @@ function resetTransactionForm(type) {
     if (expiryGroup) expiryGroup.hidden = true;
 }
 
+function stockLimitMessage(currentStock) {
+    return '在庫が上限（' + window.TanaCalc.MAX_STOCK + '）を超えるため記録できません（現在: ' + currentStock + '）';
+}
+
 /**
- * 取引を書く。商品がまだ有効かを、書き込みと同じトランザクションの中で確かめる
- * （確認ダイアログの間に別のタブで削除された商品へ書かない）
+ * 取引を書く。商品がまだ有効か・在庫が上限に収まるかを、書き込みと同じトランザクションの中で確かめる
+ * （確認ダイアログの間に別のタブで削除された商品へ書かない。別のタブの同時の保存で上限を超えない）
  */
 function addTransactionChecked(transaction) {
     return runWriteTx(['products', 'stock_transactions'], (tx, ctx) => {
@@ -1299,8 +1303,17 @@ function addTransactionChecked(transaction) {
             if (!product || product.isActive === false) {
                 throw new Error('商品が見つかりません（削除された可能性があります）');
             }
-            ctx.result = product;
-            tx.objectStore('stock_transactions').add(transaction);
+            // 在庫の読み出し・上限の確認・書き込みを同じトランザクションで行う（別のタブの同時の保存と重ねない）
+            const txStore = tx.objectStore('stock_transactions');
+            const stockReq = txStore.index('productId').getAll(transaction.productId);
+            stockReq.onsuccess = ctx.guard(() => {
+                const currentStock = window.TanaCalc.calculateCurrentStock(stockReq.result);
+                if (Math.abs(currentStock + transaction.quantity) > window.TanaCalc.MAX_STOCK) {
+                    throw new Error(stockLimitMessage(currentStock));
+                }
+                ctx.result = product;
+                txStore.add(transaction);
+            });
         });
     });
 }
@@ -1320,8 +1333,9 @@ async function saveTransaction(type) {
             const existingTx = await dbGetByIndex('stock_transactions', 'productId', transaction.productId);
             const currentStock = window.TanaCalc.calculateCurrentStock(existingTx);
             // 在庫は ±MAX_STOCK まで（棚卸の記録とその書き出しが、インポートの範囲に収まるように）
+            // 早めの案内。確定の判断は addTransactionChecked のトランザクションの中で行う
             if (Math.abs(currentStock + transaction.quantity) > window.TanaCalc.MAX_STOCK) {
-                showToast('在庫が上限（' + window.TanaCalc.MAX_STOCK + '）を超えるため記録できません（現在: ' + currentStock + '）', 'error');
+                showToast(stockLimitMessage(currentStock), 'error');
                 return;
             }
             // Check if use/sell would result in negative stock
@@ -1340,7 +1354,7 @@ async function saveTransaction(type) {
             resetTransactionForm(type);
         } catch (err) {
             console.error('Failed to save transaction:', err);
-            showToast(err && /^商品が見つかりません/.test(err.message) ? err.message : '保存に失敗しました', 'error');
+            showToast(err && /^(商品が見つかりません|在庫が上限)/.test(err.message) ? err.message : '保存に失敗しました', 'error');
         }
     }, btn);
 }
@@ -2507,13 +2521,16 @@ function writeImportTx(data, opts) {
         productsReq.onsuccess = ctx.guard(() => {
             const countsReq = countStore.getAll();
             countsReq.onsuccess = ctx.guard(() => {
-                ctx.result = applyImport(tx, data, options, productsReq.result, countsReq.result);
+                const txReq = tx.objectStore('stock_transactions').getAll();
+                txReq.onsuccess = ctx.guard(() => {
+                    ctx.result = applyImport(tx, data, options, productsReq.result, countsReq.result, txReq.result);
+                });
             });
         });
     });
 }
 
-function applyImport(tx, data, options, existingProducts, existingCounts) {
+function applyImport(tx, data, options, existingProducts, existingCounts, existingTransactions) {
     const existingById = new Map(existingProducts.map(p => [p.id, p]));
     const skip = (store, id) => options.skipExisting && store.has(id);
     const products = data.products.filter(p => !skip(existingById, p.id));
@@ -2525,6 +2542,14 @@ function applyImport(tx, data, options, existingProducts, existingCounts) {
             throw new Error('取引の商品が見つかりません（' + t.productId + '）');
         }
     });
+
+    // 既存の取引と合わせた商品ごとの在庫が ±MAX_STOCK に収まること（超えると画面の操作で直せない）
+    const overflow = window.TanaCalc.findStockOverflow(existingTransactions || [], data.stock_transactions, options);
+    if (overflow) {
+        const product = data.products.find(p => p.id === overflow.productId) || existingById.get(overflow.productId);
+        throw new Error('在庫が上限（' + window.TanaCalc.MAX_STOCK + '）を超えます（' + (product ? product.name : overflow.productId)
+            + ': ' + overflow.stock + '）。データは変更していません');
+    }
 
     // 進行中の棚卸は全体で1件まで
     const countIds = new Set(existingCounts.map(c => c.id));
@@ -2628,7 +2653,7 @@ async function importFromFile(file) {
         showToast('インポートが完了しました' + note, 'success');
     } catch (err) {
         console.error('Import failed:', err);
-        const known = err && /^(取引の商品|進行中の棚卸|商品コードの振り直し)/.test(err.message);
+        const known = err && /^(取引の商品|進行中の棚卸|商品コードの振り直し|在庫が上限)/.test(err.message);
         showToast('インポートエラー: ' + (known ? err.message : '書き込みに失敗しました。データは変更していません'), 'error');
     }
     await initAppSettings();
