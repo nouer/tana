@@ -2,7 +2,7 @@ services:
   tana-app:
     # テスト/E2E 用: ホストへポート公開しない（ポート競合を根絶する）
     build: .
-    image: "${COMPOSE_PROJECT_NAME:-tana}_app_image"
+    image: "${TANA_IMAGE_PREFIX:-${COMPOSE_PROJECT_NAME:-tana}}_app_image"
     networks:
       tana_net:
         ipv4_address: "${TANA_APP_IP:-172.33.0.10}"
@@ -19,7 +19,7 @@ services:
 
   tana-app-public:
     # ブラウザアクセス用: ホストへポート公開する（必要なら TANA_PORT で変更）
-    image: "${COMPOSE_PROJECT_NAME:-tana}_app_image"
+    image: "${TANA_IMAGE_PREFIX:-${COMPOSE_PROJECT_NAME:-tana}}_app_image"
     build: .
     ports:
       - "${TANA_PORT:-8088}:80"
@@ -33,6 +33,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.test
+    image: "${TANA_IMAGE_PREFIX:-${COMPOSE_PROJECT_NAME:-tana}}_test_image"
     environment:
       - TANA_PORT=${TANA_PORT:-8088}
       - E2E_APP_IP=${TANA_APP_IP:-172.33.0.10}
