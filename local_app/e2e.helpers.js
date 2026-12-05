@@ -3,12 +3,52 @@
  * e2e.test.js と e2e.workflow.test.js の両方から利用される
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
 /**
  * Puppeteer の page と baseUrl を受け取り、ヘルパー関数群を返すファクトリ
  * @param {import('puppeteer').Page} page
  * @param {string} baseUrl
  */
 function createHelpers(page, baseUrl) {
+
+    /**
+     * トーストが出た回数をページ側で数える（前のテストのトーストが残っていても、新しいトーストだけを待てるように）
+     * 読み込みごとに id を変え、回数は 0 から数え直す
+     */
+    function installToastCounter() {
+        if (window.__toastState) return;
+        window.__toastState = { id: Math.random().toString(36).slice(2), seq: 0, text: '', type: '' };
+        const start = () => {
+            const toast = document.getElementById('toast');
+            const text = document.getElementById('toast-text');
+            if (!toast || !text) return;
+            const bump = () => {
+                if (toast.style.display === 'block' && text.textContent) {
+                    window.__toastState.seq++;
+                    window.__toastState.text = text.textContent;
+                    window.__toastState.type = toast.className;
+                }
+            };
+            new MutationObserver(bump).observe(toast, { attributes: true, attributeFilter: ['style', 'class'] });
+            new MutationObserver(bump).observe(text, { childList: true, characterData: true, subtree: true });
+        };
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+        else start();
+    }
+    page.evaluateOnNewDocument(installToastCounter).catch(() => {});
+    page.evaluate(installToastCounter).catch(() => {});
+
+    /** 「ここまでに出たトースト」の印。waitForToast はこれより後に出たトーストだけを待つ */
+    let toastMark = { id: null, seq: 0 };
+
+    async function markToast() {
+        toastMark = await page.evaluate(() => (window.__toastState
+            ? { id: window.__toastState.id, seq: window.__toastState.seq }
+            : { id: null, seq: 0 }));
+    }
 
     /** 短い待機 */
     function sleep(ms) {
@@ -19,7 +59,7 @@ function createHelpers(page, baseUrl) {
     async function reloadPage() {
         await page.goto(baseUrl, { waitUntil: 'networkidle0', timeout: 15000 });
         await page.waitForFunction(() => !!window.appReady, { timeout: 15000 });
-        await sleep(500);
+        await markToast();
     }
 
     /** タブ切り替え（JS直接呼び出しで確実に切り替え） */
@@ -50,17 +90,23 @@ function createHelpers(page, baseUrl) {
         await sleep(300);
     }
 
-    /** Toast メッセージを待つ */
+    /**
+     * 印（markToast）より後に出た新しいトーストを待ち、その文言を返す。出なければ null
+     * （表示中かどうかだけを見ると、前の操作のトーストが残っていても通ってしまう）
+     */
     async function waitForToast(timeout = 5000) {
         try {
             await page.waitForFunction(
-                () => {
-                    const toast = document.getElementById('toast');
-                    return toast && toast.style.display === 'block';
+                (mark) => {
+                    const st = window.__toastState;
+                    if (!st) return false;
+                    return st.id !== mark.id ? st.seq > 0 : st.seq > mark.seq;
                 },
-                { timeout }
+                { timeout, polling: 50 },
+                toastMark
             );
-            const text = await page.$eval('#toast-text', el => el.textContent);
+            const text = await page.evaluate(() => window.__toastState.text);
+            await markToast();
             return text;
         } catch (e) {
             return null;
@@ -228,6 +274,74 @@ function createHelpers(page, baseUrl) {
         await sleep(100);
     }
 
+    /** 条件が成り立つまで待つ（Node 側の条件。固定の待ちの代わり） */
+    async function waitUntil(fn, timeout = 15000, label = '条件') {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+            if (await fn()) return;
+            await sleep(100);
+        }
+        throw new Error(label + 'が ' + timeout + 'ms 以内に成り立ちませんでした');
+    }
+
+    /**
+     * 設定画面の「エクスポート」ボタンで書き出し、ダウンロードされたファイルを読む
+     * @returns {Promise<{file: string, data: object}>}
+     */
+    async function exportViaUI() {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tana-e2e-dl-'));
+        // 保存先の指定はこのセッションに結び付くので、セッションは閉じずに置く
+        const client = await page.target().createCDPSession();
+        await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
+        await switchToTab('settings');
+        await markToast();
+        // 本物のクリックで押す（操作なしの連続ダウンロードはブラウザに止められる）
+        await page.click('#export-data-btn');
+        const toast = await waitForToast(15000);
+        if (!toast || !/エクスポートしました/.test(toast)) throw new Error('エクスポートのトーストが出ません: ' + toast);
+        const find = () => fs.readdirSync(dir).find(f => /^tana_export_.*\.json$/.test(f));
+        await waitUntil(() => !!find(), 15000, 'エクスポートのファイル');
+        const file = path.join(dir, find());
+        return { file, data: JSON.parse(fs.readFileSync(file, 'utf-8')) };
+    }
+
+    /** 設定画面の「全データ削除」を、2段の確認（「削除」の入力つき）まで画面で行う */
+    async function deleteAllViaUI() {
+        await switchToTab('settings');
+        await markToast();
+        await page.evaluate(() => document.getElementById('delete-all-btn').click());
+        await page.waitForSelector('#confirm-dialog:not([hidden])', { timeout: 5000 });
+        await page.evaluate(() => document.getElementById('confirm-ok-btn').click());
+        await page.waitForSelector('#confirm-delete-input', { timeout: 5000 });
+        await page.$eval('#confirm-delete-input', el => { el.value = '削除'; });
+        await page.evaluate(() => document.getElementById('confirm-ok-btn').click());
+        const toast = await waitForToast(15000);
+        if (!toast || !/全データを削除しました/.test(toast)) throw new Error('全削除のトーストが出ません: ' + toast);
+    }
+
+    /** 設定画面のファイル選択からインポートし、確認ダイアログの OK を押す。結果のトーストを返す */
+    async function importViaUI(file) {
+        await switchToTab('settings');
+        await markToast();
+        const input = await page.$('#import-file');
+        await input.uploadFile(file);
+        await page.waitForSelector('#confirm-dialog:not([hidden])', { timeout: 10000 });
+        await page.evaluate(() => document.getElementById('confirm-ok-btn').click());
+        return waitForToast(30000);
+    }
+
+    /**
+     * 次に出る成功のトーストを待つ。エラーのトーストが出たら、その文言で失敗させる
+     * （「何かトーストが出た」だけでは、検証エラーでも通ってしまうため）
+     */
+    async function waitForSuccessToast(timeout = 10000) {
+        const text = await waitForToast(timeout);
+        const type = await page.evaluate(() => (window.__toastState ? window.__toastState.type : ''));
+        if (!text) throw new Error('トーストが ' + timeout + 'ms 以内に出ませんでした');
+        if (!/\bsuccess\b/.test(type)) throw new Error('成功ではないトースト（' + type + '）: ' + text);
+        return text;
+    }
+
     /** DB内の商品数を取得 */
     async function getProductCount() {
         return await page.evaluate(async () => {
@@ -246,6 +360,7 @@ function createHelpers(page, baseUrl) {
 
     return {
         sleep,
+        markToast,
         reloadPage,
         switchToTab,
         switchToSubTab,
@@ -259,7 +374,12 @@ function createHelpers(page, baseUrl) {
         addProductDirectly,
         addTransactionDirectly,
         getProductCount,
-        getTransactionCount
+        getTransactionCount,
+        waitForSuccessToast,
+        waitUntil,
+        exportViaUI,
+        deleteAllViaUI,
+        importViaUI
     };
 }
 

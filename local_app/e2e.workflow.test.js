@@ -11,7 +11,8 @@ const { createHelpers } = require('./e2e.helpers');
 const isE2E = !!process.env.E2E_APP_IP;
 const describeE2E = isE2E ? describe : describe.skip;
 
-jest.setTimeout(600000);
+// 1件の上限。固まったテストを5分待たない（E3）
+jest.setTimeout(120000);
 
 describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     let browser;
@@ -19,14 +20,17 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     let baseUrl;
 
     // ヘルパー関数（beforeAll後に初期化）
-    let sleep, reloadPage, switchToTab, switchToSubTab, waitForToast, waitForToastDismiss;
+    let sleep, markToast, reloadPage, switchToTab, switchToSubTab, waitForToast, waitForToastDismiss;
     let clearAllData, loadSampleDataViaJS, acceptConfirmDialog, cancelConfirmDialog;
     let fillProductForm, addProductDirectly, addTransactionDirectly, getProductCount, getTransactionCount;
+    let exportViaUI, deleteAllViaUI, importViaUI, waitForSuccessToast;
 
     let testCount = 0;
-    beforeEach(() => {
+    beforeEach(async () => {
         testCount++;
         console.log(`[WF-${testCount}] ${expect.getState().currentTestName}`);
+        // 前のテストのトーストを「新しいトースト」と取り違えない（T7）
+        if (markToast) await markToast();
     });
 
     // =========================================================================
@@ -82,16 +86,28 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         browser = await puppeteer.launch({
             headless: 'new',
-            timeout: 300000,
-            protocolTimeout: 300000,
+            timeout: 100000, // ディスクが混んでいると初回の起動に30秒ほどかかることがある
+            protocolTimeout: 90000,
             args: [
                 '--no-sandbox',
                 '--disable-setuid-sandbox',
                 '--disable-dev-shm-usage',
-                '--disable-gpu'
+                '--disable-gpu',
+                // http の配信を安全なコンテキストとして扱う（Service Worker・crypto.subtle・カメラを本番と同じ条件で動かす）
+                `--unsafely-treat-insecure-origin-as-secure=${baseUrl}`
             ]
         });
-        page = await browser.newPage();
+        // 隠しのコンテキスト（プロファイルの状態を持ち込まない）。この環境の Chromium は既定のコンテキストで
+        // ページの読み込みが終わらないことがある（security.e2e.test.js と同じ開き方にそろえる）
+        const context = await browser.createIncognitoBrowserContext();
+        page = await context.newPage();
+        page.setDefaultTimeout(20000);
+        // お知らせなどで開いた別のタブは閉じる（開いたままにすると後のテストの資源を食う）
+        browser.on('targetcreated', async (target) => {
+            if (target.type() !== 'page') return;
+            const opened = await target.page().catch(() => null);
+            if (opened && opened !== page) await opened.close().catch(() => {});
+        });
         await page.setViewport({ width: 1280, height: 800 });
 
         page.on('pageerror', error => {
@@ -117,6 +133,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         // ヘルパー関数を初期化
         const helpers = createHelpers(page, baseUrl);
         sleep = helpers.sleep;
+        markToast = helpers.markToast;
         reloadPage = helpers.reloadPage;
         switchToTab = helpers.switchToTab;
         switchToSubTab = helpers.switchToSubTab;
@@ -131,6 +148,10 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         addTransactionDirectly = helpers.addTransactionDirectly;
         getProductCount = helpers.getProductCount;
         getTransactionCount = helpers.getTransactionCount;
+        exportViaUI = helpers.exportViaUI;
+        waitForSuccessToast = helpers.waitForSuccessToast;
+        deleteAllViaUI = helpers.deleteAllViaUI;
+        importViaUI = helpers.importViaUI;
     });
 
     afterAll(async () => {
@@ -184,7 +205,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.type('#phone', '03-1234-5678');
 
             await page.click('#save-business-info-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
 
             // リロード後も永続化されていることを確認
@@ -201,7 +222,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.type('#default-expiry-alert-days', '30');
 
             await page.click('#save-inventory-settings-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
         });
 
@@ -225,7 +246,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             });
 
             await page.click('#save-product-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
             await waitForToastDismiss();
 
@@ -251,7 +272,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             });
 
             await page.click('#save-product-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
             await waitForToastDismiss();
 
@@ -335,11 +356,16 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             const expiryField = await page.$('#receive-expiry-date');
             if (expiryField) {
                 await page.$eval('#receive-expiry-date', el => el.value = '');
-                await page.type('#receive-expiry-date', '2027-12-31');
+                await page.$eval('#receive-expiry-date', (el) => {
+                    // type="date" へ page.type で打つと年の欄に桁が溢れて「71231-02-02」のような値になる。値を直接入れる
+                    el.value = '2027-12-31';
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                });
             }
 
             await page.click('#save-receive-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
             await waitForToastDismiss();
 
@@ -381,7 +407,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.type('#receive-unit-cost', '1900');
 
             await page.click('#save-receive-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
             await waitForToastDismiss();
 
@@ -474,7 +500,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.type('#use-quantity', '30');
 
             await page.click('#save-use-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
             await waitForToastDismiss();
         });
@@ -490,7 +516,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.type('#sell-quantity', '2');
 
             await page.click('#save-sell-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
             await waitForToastDismiss();
         });
@@ -1016,6 +1042,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // =========================================================================
     describe('UC7: データ保全 — バックアップと復元', () => {
         let exportedData;
+        let exportedFile;
         let productCountBefore;
         let txCountBefore;
 
@@ -1025,26 +1052,10 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await reloadPage();
         });
 
-        test('WF-UC7-001: エクスポートでJSONが正しく生成される', async () => {
-            exportedData = await page.evaluate(async () => {
-                const products = await dbGetAll('products');
-                const transactions = await dbGetAll('stock_transactions');
-                const counts = await dbGetAll('inventory_counts');
-                const settingKeys = ['business_info', 'inventory_settings', 'notification_enabled'];
-                const settings = {};
-                for (const key of settingKeys) {
-                    const val = await getSetting(key);
-                    if (val !== null) settings[key] = val;
-                }
-                return {
-                    appName: 'tana',
-                    version: '1.0.0',
-                    products,
-                    stock_transactions: transactions,
-                    inventory_counts: counts,
-                    settings
-                };
-            });
+        test('WF-UC7-001: エクスポートのボタンでJSONが正しく書き出される', async () => {
+            const exported = await exportViaUI();
+            exportedData = exported.data;
+            exportedFile = exported.file;
 
             expect(exportedData.appName).toBe('tana');
             expect(exportedData.products.length).toBeGreaterThan(0);
@@ -1054,47 +1065,19 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             txCountBefore = exportedData.stock_transactions.length;
         });
 
-        test('WF-UC7-002: 全データ削除で商品0件・取引0件になる', async () => {
-            await clearAllData();
-            await sleep(300);
+        test('WF-UC7-002: 画面の全データ削除で商品0件・取引0件になる', async () => {
+            await deleteAllViaUI();
 
-            const pCount = await getProductCount();
-            expect(pCount).toBe(0);
-
-            const tCount = await getTransactionCount();
-            expect(tCount).toBe(0);
+            expect(await getProductCount()).toBe(0);
+            expect(await getTransactionCount()).toBe(0);
         });
 
-        test('WF-UC7-003: エクスポートしたデータをインポートして復元する', async () => {
-            await page.evaluate(async (data) => {
-                if (data.products) {
-                    for (const p of data.products) {
-                        try { await dbAdd('products', p); } catch (e) { await dbUpdate('products', p); }
-                    }
-                }
-                if (data.stock_transactions) {
-                    for (const tx of data.stock_transactions) {
-                        try { await dbAdd('stock_transactions', tx); } catch (e) { await dbUpdate('stock_transactions', tx); }
-                    }
-                }
-                if (data.inventory_counts) {
-                    for (const c of data.inventory_counts) {
-                        try { await dbAdd('inventory_counts', c); } catch (e) { await dbUpdate('inventory_counts', c); }
-                    }
-                }
-                if (data.settings) {
-                    for (const [key, value] of Object.entries(data.settings)) {
-                        await saveSetting(key, value);
-                    }
-                }
-            }, exportedData);
-            await sleep(300);
+        test('WF-UC7-003: エクスポートしたファイルを画面からインポートして復元する', async () => {
+            const toast = await importViaUI(exportedFile);
+            expect(toast).toMatch(/インポートが完了しました/);
 
-            const afterProductCount = await getProductCount();
-            expect(afterProductCount).toBe(productCountBefore);
-
-            const afterTxCount = await getTransactionCount();
-            expect(afterTxCount).toBe(txCountBefore);
+            expect(await getProductCount()).toBe(productCountBefore);
+            expect(await getTransactionCount()).toBe(txCountBefore);
         });
 
         test('WF-UC7-004: 復元後のダッシュボードが正常に表示される', async () => {
@@ -1250,7 +1233,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // 保存
             await page.click('#save-product-btn');
-            const toast = await waitForToast();
+            const toast = await waitForSuccessToast();
             expect(toast).toBeTruthy();
             await waitForToastDismiss();
 

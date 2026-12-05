@@ -15,7 +15,7 @@ describe('在庫計算', () => {
     test('UT-STK-002: 入庫+使用 → 差分', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 10 },
-            { transactionType: 'use', quantity: 3 }
+            { transactionType: 'use', quantity: -3 }
         ];
         expect(TanaCalc.calculateCurrentStock(transactions)).toBe(7);
     });
@@ -23,7 +23,7 @@ describe('在庫計算', () => {
     test('UT-STK-003: 入庫+販売 → 差分', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 10 },
-            { transactionType: 'sell', quantity: 2 }
+            { transactionType: 'sell', quantity: -2 }
         ];
         expect(TanaCalc.calculateCurrentStock(transactions)).toBe(8);
     });
@@ -31,7 +31,7 @@ describe('在庫計算', () => {
     test('UT-STK-004: 入庫+廃棄 → 差分', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 10 },
-            { transactionType: 'dispose', quantity: 1 }
+            { transactionType: 'dispose', quantity: -1 }
         ];
         expect(TanaCalc.calculateCurrentStock(transactions)).toBe(9);
     });
@@ -51,7 +51,7 @@ describe('在庫計算', () => {
     test('UT-STK-007: 出庫が入庫を超える → 負の値', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 3 },
-            { transactionType: 'use', quantity: 10 }
+            { transactionType: 'use', quantity: -10 }
         ];
         expect(TanaCalc.calculateCurrentStock(transactions)).toBe(-7);
     });
@@ -60,7 +60,7 @@ describe('在庫計算', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 10, lotNumber: 'LOT-A', expiryDate: '2025-06-01' },
             { transactionType: 'receive', quantity: 5, lotNumber: 'LOT-B', expiryDate: '2025-12-01' },
-            { transactionType: 'use', quantity: 3, lotNumber: 'LOT-A' }
+            { transactionType: 'use', quantity: -3, lotNumber: 'LOT-A' }
         ];
         const result = TanaCalc.calculateStockByLot(transactions);
         expect(result).toHaveLength(2);
@@ -75,7 +75,7 @@ describe('在庫計算', () => {
     test('UT-STK-009: calculateStockByLot ロット番号なし', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 10 },
-            { transactionType: 'use', quantity: 3 }
+            { transactionType: 'use', quantity: -3 }
         ];
         const result = TanaCalc.calculateStockByLot(transactions);
         expect(result).toHaveLength(1);
@@ -86,7 +86,7 @@ describe('在庫計算', () => {
     test('UT-STK-010: calculateStockValue 基本計算', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 10, unitCost: 100 },
-            { transactionType: 'use', quantity: 3 }
+            { transactionType: 'use', quantity: -3 }
         ];
         // remaining = 7, avgCost = 100, value = 700
         expect(TanaCalc.calculateStockValue(transactions)).toBe(700);
@@ -96,7 +96,7 @@ describe('在庫計算', () => {
         const transactions = [
             { transactionType: 'receive', quantity: 10, unitCost: 100 },
             { transactionType: 'receive', quantity: 10, unitCost: 200 },
-            { transactionType: 'use', quantity: 5 }
+            { transactionType: 'use', quantity: -5 }
         ];
         // totalReceived = 20, totalCost = 1000+2000 = 3000, avgCost = 150
         // remaining = 15, value = 15 * 150 = 2250
@@ -113,7 +113,8 @@ describe('在庫計算', () => {
 // ============================================================
 
 describe('期限管理', () => {
-    const refDate = new Date('2025-01-01');
+    // new Date('2025-01-01') は UTC の0時なので、西側のタイムゾーンでは前日になる。地方時の日付で作る
+    const refDate = new Date(2025, 0, 1);
 
     test('UT-EXP-001: 期限が30日以上先 → "ok"', () => {
         expect(TanaCalc.getExpiryStatus('2025-03-01', 30, refDate)).toBe('ok');
@@ -521,9 +522,10 @@ describe('取引バリデーション', () => {
     });
 
     test('UT-VT-009: 全有効取引種別 → 各valid', () => {
-        const types = ['receive', 'use', 'sell', 'adjust', 'dispose'];
-        types.forEach(type => {
-            const result = TanaCalc.validateTransaction({ ...validTransaction, transactionType: type });
+        // 保存形式: 入庫は正、使用・販売・廃棄は負、調整は0以外
+        const cases = [['receive', 10], ['use', -10], ['sell', -10], ['adjust', 10], ['adjust', -10], ['dispose', -10]];
+        cases.forEach(([type, quantity]) => {
+            const result = TanaCalc.validateTransaction({ ...validTransaction, transactionType: type, quantity });
             expect(result.valid).toBe(true);
         });
     });
@@ -543,7 +545,7 @@ describe('取引バリデーション', () => {
 describe('インポートバリデーション', () => {
     const validImportData = {
         appName: 'tana',
-        products: [{ id: 'P-0001', name: '商品A' }],
+        products: [{ id: 'P-0001', name: '商品A', category: 'consumable' }],
         stock_transactions: [],
         inventory_counts: [],
         settings: {}
@@ -768,8 +770,8 @@ describe('レポート', () => {
             { id: 'P2', name: '商品B', productCode: 'P-0002', category: 'retail', unit: '本', minStock: 3 }
         ];
         const transactions = [
-            { productId: 'P1', quantity: 10 },
-            { productId: 'P2', quantity: 5 }
+            { productId: 'P1', transactionType: 'receive', quantity: 10 },
+            { productId: 'P2', transactionType: 'receive', quantity: 5 }
         ];
         const result = TanaCalc.buildStockSummaryReport(products, transactions);
         expect(result).toHaveLength(2);
@@ -810,8 +812,8 @@ describe('レポート', () => {
     test('UT-RPT-003: buildTransactionReport 日付範囲フィルタ', () => {
         const transactions = [
             { productId: 'P1', transactionType: 'receive', date: '2025-01-01', quantity: 10 },
-            { productId: 'P1', transactionType: 'use', date: '2025-01-15', quantity: 3 },
-            { productId: 'P1', transactionType: 'sell', date: '2025-02-01', quantity: 2 },
+            { productId: 'P1', transactionType: 'use', date: '2025-01-15', quantity: -3 },
+            { productId: 'P1', transactionType: 'sell', date: '2025-02-01', quantity: -2 },
             { productId: 'P1', transactionType: 'receive', date: '2025-03-01', quantity: 5 }
         ];
         const products = [{ id: 'P1', name: '商品A', productCode: 'P-0001' }];
@@ -880,11 +882,11 @@ describe('レポート', () => {
             { id: 'P3', name: '正常商品', minStock: 3 }
         ];
         const transactions = [
-            { productId: 'P1', quantity: -5 },
-            { productId: 'P1', quantity: 5 },
-            { productId: 'P1', quantity: -5 },  // P1: net -5 → <=0 → zero
-            { productId: 'P2', quantity: 5 },    // P2: 5 <= 10 → low
-            { productId: 'P3', quantity: 20 }    // P3: 20 > 3 → normal
+            { productId: 'P1', transactionType: 'use', quantity: -5 },
+            { productId: 'P1', transactionType: 'receive', quantity: 5 },
+            { productId: 'P1', transactionType: 'use', quantity: -5 },  // P1: net -5 → <=0 → zero
+            { productId: 'P2', transactionType: 'receive', quantity: 5 },    // P2: 5 <= 10 → low
+            { productId: 'P3', transactionType: 'receive', quantity: 20 }    // P3: 20 > 3 → normal
         ];
         const result = TanaCalc.buildStockSummaryReport(products, transactions);
         expect(result[0].status).toBe('zero');
@@ -1033,5 +1035,411 @@ describe('12. サンプルデータ整合性', () => {
         sampleData.stock_transactions.forEach(tx => {
             expect(validTypes).toContain(tx.transactionType);
         });
+    });
+});
+
+// =============================================================================
+// 13. 改修（2026-12）: 符号・FEFO・期限・入力・インポート
+// =============================================================================
+describe('13. 在庫の符号（保存形式）', () => {
+    test('UT-STK-013: アプリの保存形式（使用は負数）で在庫・金額が正しい（B4）', () => {
+        const tx = [
+            { transactionType: 'receive', quantity: 10, unitCost: 100 },
+            { transactionType: 'use', quantity: -8 }
+        ];
+        expect(TanaCalc.calculateCurrentStock(tx)).toBe(2);
+        expect(TanaCalc.calculateStockValue(tx)).toBe(200);
+    });
+
+    test('UT-STK-014: 文字列の数量を連結しない・不明な種別は数えない', () => {
+        const tx = [
+            { transactionType: 'receive', quantity: 5 },
+            { transactionType: 'use', quantity: '<img src=x>' },
+            { transactionType: 'x', quantity: 100 }
+        ];
+        expect(TanaCalc.calculateCurrentStock(tx)).toBe(5);
+        const map = TanaCalc.buildStockMap([
+            { productId: 'A', transactionType: 'receive', quantity: 5 },
+            { productId: 'A', transactionType: 'use', quantity: '3' },
+            { productId: '__proto__', transactionType: 'receive', quantity: 1 }
+        ]);
+        // 数でない数量は 0 として数える（連結も変換もしない）
+        expect(map.A).toBe(5);
+        expect(({}).quantity).toBeUndefined();
+    });
+
+    test('UT-STK-015: 在庫0以下なら金額は0、入庫単価が無ければ0', () => {
+        expect(TanaCalc.calculateStockValue([{ transactionType: 'receive', quantity: 3, unitCost: 10 }, { transactionType: 'sell', quantity: -3 }])).toBe(0);
+        expect(TanaCalc.calculateStockValue([{ transactionType: 'receive', quantity: 3 }])).toBe(0);
+    });
+
+    test('UT-RPT-015: buildStockSummaryReport は文字列の数量を連結しない', () => {
+        const r = TanaCalc.buildStockSummaryReport([{ id: 'P1', name: 'A', minStock: 1 }],
+            [{ productId: 'P1', transactionType: 'receive', quantity: 5 }, { productId: 'P1', transactionType: 'use', quantity: '2' }]);
+        expect(r[0].currentStock).toBe(5);
+    });
+});
+
+describe('13. FEFO（期限の近い順の割り当て）', () => {
+    test('UT-FEFO-001: 使用は期限の近いロットから減る（B3）', () => {
+        const lots = TanaCalc.calculateLotBalances([
+            { transactionType: 'receive', quantity: 10, lotNumber: 'B', expiryDate: '2027-06-01', date: '2026-01-01' },
+            { transactionType: 'receive', quantity: 10, lotNumber: 'A', expiryDate: '2027-01-01', date: '2026-01-02' },
+            { transactionType: 'use', quantity: -12, date: '2026-01-03' }
+        ]);
+        expect(lots).toEqual([{ lotNumber: 'B', expiryDate: '2027-06-01', quantity: 8 }]);
+    });
+
+    test('UT-FEFO-002: 使い切ったロットは残らない', () => {
+        const lots = TanaCalc.calculateLotBalances([
+            { transactionType: 'receive', quantity: 10, lotNumber: 'L1', expiryDate: '2020-01-01', date: '2026-01-01' },
+            { transactionType: 'use', quantity: -10, date: '2026-01-02' }
+        ]);
+        expect(lots).toEqual([]);
+    });
+
+    test('UT-FEFO-003: 日付順に処理する（後から入った期限の近いロットは、前の使用に使われない）', () => {
+        const lots = TanaCalc.calculateLotBalances([
+            { transactionType: 'receive', quantity: 5, lotNumber: 'OLD', expiryDate: '2028-01-01', date: '2026-01-01' },
+            { transactionType: 'use', quantity: -3, date: '2026-01-02' },
+            { transactionType: 'receive', quantity: 5, lotNumber: 'NEW', expiryDate: '2027-01-01', date: '2026-01-03' }
+        ]);
+        expect(lots).toEqual([
+            { lotNumber: 'OLD', expiryDate: '2028-01-01', quantity: 2 },
+            { lotNumber: 'NEW', expiryDate: '2027-01-01', quantity: 5 }
+        ]);
+    });
+
+    test('UT-FEFO-004: ロット番号を指定した出庫はそのロットから先に減る', () => {
+        const lots = TanaCalc.calculateLotBalances([
+            { transactionType: 'receive', quantity: 5, lotNumber: 'A', expiryDate: '2027-01-01', date: '2026-01-01' },
+            { transactionType: 'receive', quantity: 5, lotNumber: 'B', expiryDate: '2028-01-01', date: '2026-01-01' },
+            { transactionType: 'use', quantity: -2, lotNumber: 'B', date: '2026-01-02' }
+        ]);
+        expect(lots.find(l => l.lotNumber === 'A').quantity).toBe(5);
+        expect(lots.find(l => l.lotNumber === 'B').quantity).toBe(3);
+    });
+
+    test('UT-FEFO-005: 期限なしのロットは最後に減る。減の調整も割り当てる', () => {
+        const lots = TanaCalc.calculateLotBalances([
+            { transactionType: 'receive', quantity: 5, date: '2026-01-01' },
+            { transactionType: 'receive', quantity: 5, lotNumber: 'A', expiryDate: '2027-01-01', date: '2026-01-01' },
+            { transactionType: 'adjust', quantity: -6, date: '2026-01-02' }
+        ]);
+        expect(lots).toEqual([{ lotNumber: '', expiryDate: '', quantity: 4 }]);
+    });
+
+    test('UT-FEFO-006: 増の調整はロット不明（期限なし）として持つ', () => {
+        const lots = TanaCalc.calculateLotBalances([
+            { transactionType: 'receive', quantity: 5, lotNumber: 'A', expiryDate: '2027-01-01', date: '2026-01-01' },
+            { transactionType: 'adjust', quantity: 2, date: '2026-01-02' }
+        ]);
+        expect(lots).toEqual([
+            { lotNumber: 'A', expiryDate: '2027-01-01', quantity: 5 },
+            { lotNumber: '', expiryDate: '', quantity: 2 }
+        ]);
+    });
+
+    test('UT-FEFO-007: 在庫を超える出庫は不足として持ち、次の入庫で埋める（ロットの合計＝max(0, 在庫)）', () => {
+        const tx = [
+            { transactionType: 'use', quantity: -3, date: '2026-01-01' },
+            { transactionType: 'receive', quantity: 5, lotNumber: 'A', expiryDate: '2027-01-01', date: '2026-01-02' }
+        ];
+        expect(TanaCalc.calculateLotBalances(tx)).toEqual([{ lotNumber: 'A', expiryDate: '2027-01-01', quantity: 2 }]);
+        expect(TanaCalc.calculateCurrentStock(tx)).toBe(2);
+    });
+
+    test('UT-FEFO-008: ロット名 __proto__ でプロトタイプを汚さない（codex #08）', () => {
+        TanaCalc.calculateStockByLot([{ transactionType: 'receive', lotNumber: '__proto__', quantity: 1, expiryDate: '2099-01-01', date: '2026-01-01' }]);
+        expect(({}).expiryDate).toBeUndefined();
+        expect(({}).quantity).toBeUndefined();
+    });
+
+    test('UT-FEFO-009: buildLotBalanceMap は商品ごとに割り当てる', () => {
+        const map = TanaCalc.buildLotBalanceMap([
+            { productId: 'P1', transactionType: 'receive', quantity: 4, lotNumber: 'A', expiryDate: '2027-01-01', date: '2026-01-01' },
+            { productId: 'P2', transactionType: 'use', quantity: -4, date: '2026-01-02' }
+        ]);
+        expect(map.P1).toEqual([{ lotNumber: 'A', expiryDate: '2027-01-01', quantity: 4 }]);
+        expect(map.P2).toEqual([]);
+    });
+});
+
+describe('13. 期限の判定（地方時の日付）', () => {
+    test('UT-EXP-011: 期限当日は期限切れではなく warning（期限日 < 基準日 だけが expired）', () => {
+        expect(TanaCalc.getExpiryStatus('2026-03-10', 0, '2026-03-10')).toBe('warning');
+        expect(TanaCalc.getExpiryStatus('2026-03-09', 0, '2026-03-10')).toBe('expired');
+        expect(TanaCalc.daysUntilExpiry('2026-03-10', '2026-03-10')).toBe(0);
+        expect(TanaCalc.daysUntilExpiry('2026-03-09', '2026-03-10')).toBe(-1);
+    });
+
+    test('UT-EXP-012: Date の基準日は地方時の年月日で比べる（23:30 でも同じ日）', () => {
+        const late = new Date(2026, 2, 10, 23, 30);
+        expect(TanaCalc.daysUntilExpiry('2026-03-10', late)).toBe(0);
+        expect(TanaCalc.getExpiryStatus('2026-03-10', 0, late)).toBe('warning');
+        const early = new Date(2026, 2, 10, 0, 30);
+        expect(TanaCalc.daysUntilExpiry('2026-03-11', early)).toBe(1);
+    });
+
+    test('UT-EXP-013: 夏時間をまたいでも日数がずれない', () => {
+        expect(TanaCalc.daysUntilExpiry('2026-04-01', '2026-03-01')).toBe(31);
+        expect(TanaCalc.daysUntilExpiry('2026-11-30', '2026-10-01')).toBe(60);
+    });
+
+    test('UT-EXP-014: 実在しない日付は期限として扱わない', () => {
+        expect(TanaCalc.isValidDateString('2026-02-30')).toBe(false);
+        expect(TanaCalc.isValidDateString('2024-02-29')).toBe(true);
+        expect(TanaCalc.isValidDateString('2026-2-3')).toBe(false);
+        expect(TanaCalc.daysUntilExpiry('2026-02-30', '2026-02-01')).toBeNull();
+        expect(TanaCalc.getExpiryStatus('2026-02-30', 30, '2026-02-01')).toBe('ok');
+    });
+
+    test('UT-EXP-015: formatDate は日付だけの文字列を地方時の日付として表示する', () => {
+        expect(TanaCalc.formatDate('2026-01-01')).toBe('2026/01/01');
+        expect(TanaCalc.formatLocalDate(new Date(2026, 0, 2, 23, 59))).toBe('2026-01-02');
+    });
+
+    test('UT-EXP-016: アラート日数は商品の値（0も有効）、無ければ全体設定、それも無ければ30', () => {
+        expect(TanaCalc.resolveExpiryAlertDays({ expiryAlertDays: 0 }, 60)).toBe(0);
+        expect(TanaCalc.resolveExpiryAlertDays({ expiryAlertDays: 7 }, 60)).toBe(7);
+        expect(TanaCalc.resolveExpiryAlertDays({}, 60)).toBe(60);
+        expect(TanaCalc.resolveExpiryAlertDays({ expiryAlertDays: '' }, undefined)).toBe(30);
+        expect(TanaCalc.resolveExpiryAlertDays({ expiryAlertDays: 'x' }, 'y')).toBe(30);
+    });
+});
+
+describe('13. 期限レポート・アラート（FEFO の残量で判定）', () => {
+    const products = [{ id: 'P1', name: '商品A', trackExpiry: true, expiryAlertDays: 7 }];
+
+    test('UT-RPT-016: 使い切ったロットは期限レポートに出ない（B3）', () => {
+        const tx = [
+            { productId: 'P1', transactionType: 'receive', quantity: 10, lotNumber: 'L1', expiryDate: '2026-03-15', date: '2026-01-01' },
+            { productId: 'P1', transactionType: 'use', quantity: -10, date: '2026-01-02' }
+        ];
+        expect(TanaCalc.buildExpiryReport(tx, products, '2026-03-10')).toEqual([]);
+    });
+
+    test('UT-RPT-017: 商品のアラート日数で判定し、30日固定の「間近」で上書きしない（codex #07）', () => {
+        const tx = [
+            { productId: 'P1', transactionType: 'receive', quantity: 3, lotNumber: 'L1', expiryDate: '2026-03-30', date: '2026-01-01' },
+            { productId: 'P1', transactionType: 'receive', quantity: 3, lotNumber: 'L2', expiryDate: '2026-03-15', date: '2026-01-01' },
+            { productId: 'P1', transactionType: 'receive', quantity: 3, lotNumber: 'L3', expiryDate: '2026-03-09', date: '2026-01-01' },
+            { productId: 'P1', transactionType: 'receive', quantity: 3, lotNumber: 'L4', expiryDate: '2026-03-10', date: '2026-01-01' }
+        ];
+        const r = TanaCalc.buildExpiryReport(tx, products, '2026-03-10');
+        expect(r.map(x => [x.lotNumber, x.daysUntil, x.status])).toEqual([
+            ['L3', -1, 'expired'], ['L4', 0, 'warning'], ['L2', 5, 'warning'], ['L1', 20, 'normal']
+        ]);
+    });
+
+    test('UT-RPT-018: 期限アラート日数が未設定なら全体設定の日数を使う', () => {
+        const tx = [{ productId: 'P2', transactionType: 'receive', quantity: 1, lotNumber: 'L', expiryDate: '2026-04-30', date: '2026-01-01' }];
+        const ps = [{ id: 'P2', name: 'B', trackExpiry: true }];
+        expect(TanaCalc.buildExpiryReport(tx, ps, '2026-03-10', 60)[0].status).toBe('warning');
+        expect(TanaCalc.buildExpiryReport(tx, ps, '2026-03-10', 30)[0].status).toBe('normal');
+    });
+
+    test('UT-DSH-005: getExpiryAlerts は残量が正のロットだけ・基準日と全体設定を受け取る', () => {
+        const map = TanaCalc.buildLotBalanceMap([
+            { productId: 'P1', transactionType: 'receive', quantity: 5, lotNumber: 'L1', expiryDate: '2026-03-01', date: '2026-01-01' },
+            { productId: 'P1', transactionType: 'receive', quantity: 5, lotNumber: 'L2', expiryDate: '2026-03-12', date: '2026-01-01' },
+            { productId: 'P1', transactionType: 'use', quantity: -5, date: '2026-01-02' }
+        ]);
+        const alerts = TanaCalc.getExpiryAlerts(map, products, '2026-03-10');
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0]).toMatchObject({ lotNumber: 'L2', status: 'warning', quantity: 5, productId: 'P1' });
+    });
+});
+
+describe('13. 入力の検証（B14・codex #12）', () => {
+    test('UT-INP-001: 数量は正の整数だけ（1.9・1e3・巨大な数・負・空を拒否）', () => {
+        expect(TanaCalc.parseQuantityInput('5')).toEqual({ value: 5 });
+        expect(TanaCalc.parseQuantityInput(' 12 ')).toEqual({ value: 12 });
+        ['1.9', '1e3', '99999999999999999999', '-3', '', 'abc', '0x10', '1000000'].forEach(v => {
+            expect(TanaCalc.parseQuantityInput(v).error).toBeTruthy();
+        });
+        expect(TanaCalc.parseQuantityInput('0').error).toBeTruthy();
+        expect(TanaCalc.parseQuantityInput('0', { allowZero: true })).toEqual({ value: 0 });
+        expect(TanaCalc.parseQuantityInput('999999')).toEqual({ value: 999999 });
+    });
+
+    test('UT-INP-002: 金額（単価）は空なら null、0以上の整数だけ', () => {
+        expect(TanaCalc.parseAmountInput('')).toEqual({ value: null });
+        expect(TanaCalc.parseAmountInput('120')).toEqual({ value: 120 });
+        ['12.5', '-1', '1e3', 'x', '99999999999'].forEach(v => expect(TanaCalc.parseAmountInput(v).error).toBeTruthy());
+    });
+
+    test('UT-VT-011: 取引の数量は有限の安全な整数で、種別ごとの符号に合う', () => {
+        const base = { productId: 'p1', transactionType: 'receive', quantity: 1, date: '2026-01-01' };
+        expect(TanaCalc.validateTransaction({ ...base, quantity: Infinity }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, quantity: 1.5 }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, quantity: '5' }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, quantity: 1e7 }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, quantity: -1 }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, transactionType: 'use', quantity: 3 }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, transactionType: 'use', quantity: -3 }).valid).toBe(true);
+    });
+
+    test('UT-VT-012: 実在しない日付・期限を拒否する', () => {
+        const base = { productId: 'p1', transactionType: 'receive', quantity: 1, date: '2026-01-01' };
+        expect(TanaCalc.validateTransaction({ ...base, date: '2026-02-31' }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, expiryDate: '2026-13-01' }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, expiryDate: '' }).valid).toBe(true);
+        expect(TanaCalc.validateTransaction({ ...base, unitCost: -1 }).valid).toBe(false);
+        expect(TanaCalc.validateTransaction({ ...base, unitCost: null }).valid).toBe(true);
+    });
+
+    test('UT-VP-020: 最小在庫数・アラート日数は整数、価格は有限で上限以内', () => {
+        const base = { name: 'A', category: 'consumable' };
+        expect(TanaCalc.validateProduct({ ...base, minStock: 1.5 }).valid).toBe(false);
+        expect(TanaCalc.validateProduct({ ...base, expiryAlertDays: 2.5 }).valid).toBe(false);
+        expect(TanaCalc.validateProduct({ ...base, defaultPrice: Infinity }).valid).toBe(false);
+        expect(TanaCalc.validateProduct({ ...base, costPrice: 1e12 }).valid).toBe(false);
+        expect(TanaCalc.validateProduct({ ...base, minStock: 3, expiryAlertDays: 0, defaultPrice: 120.5 }).valid).toBe(true);
+    });
+
+    test('UT-INP-003: 写真は data:image の png/jpeg/webp/gif だけ', () => {
+        expect(TanaCalc.isSafePhotoDataUrl('data:image/jpeg;base64,/9j/4AAQ')).toBe(true);
+        expect(TanaCalc.isSafePhotoDataUrl('data:image/png;base64,iVBOR==')).toBe(true);
+        ['x" onerror="alert(1)', 'javascript:alert(1)', 'https://evil.example/a.png', 'data:text/html;base64,PHNjcmlwdD4=', 'data:image/svg+xml;base64,PHN2Zz4=', '', null, 5].forEach(v => {
+            expect(TanaCalc.isSafePhotoDataUrl(v)).toBe(false);
+        });
+    });
+
+    test('UT-INP-004: 在庫設定は決まった値だけに直す（V2）', () => {
+        const s = TanaCalc.normalizeInventorySettings({ defaultTransactionType: 'x]', lowStockThreshold: 'a', expiryWarningDays: -5, scanSoundEnabled: 'no' });
+        expect(s).toEqual({ lowStockThreshold: 0, expiryWarningDays: 30, scanSoundEnabled: true, defaultTransactionType: 'receive' });
+        expect(TanaCalc.normalizeInventorySettings({ defaultTransactionType: 'sell', expiryWarningDays: 60, lowStockThreshold: 5, scanSoundEnabled: false }))
+            .toEqual({ lowStockThreshold: 5, expiryWarningDays: 60, scanSoundEnabled: false, defaultTransactionType: 'sell' });
+        expect(TanaCalc.normalizeInventorySettings(null).defaultTransactionType).toBe('receive');
+    });
+
+    test('UT-PC-007: 採番は最大値の次を1回で求め、形の違うコードは数えない（⑤）', () => {
+        expect(TanaCalc.generateProductCode(['P-0003', 'P-99999', 'P-12', 'X-9999', 42, null, 'P-0010'])).toBe('P-0011');
+    });
+
+    test('UT-CAT-005: getCategoryLabel はプロトタイプのキーを返さない', () => {
+        expect(TanaCalc.getCategoryLabel('constructor')).toBe('constructor');
+        expect(TanaCalc.getCategoryLabel('__proto__')).toBe('__proto__');
+    });
+});
+
+describe('13. インポートの全件検証（V3）', () => {
+    const product = (over) => ({ id: 'p1', productCode: 'P-0001', name: '商品', category: 'consumable', isActive: true, ...over });
+    const tx = (over) => ({ id: 't1', productId: 'p1', transactionType: 'receive', quantity: 5, date: '2026-01-01', ...over });
+    const base = (over) => ({ appName: 'tana', products: [product()], stock_transactions: [tx()], inventory_counts: [], settings: {}, ...over });
+
+    test('UT-IMP-101: 正しいデータは検証済みの新しいオブジェクトを返す（未知のキーは落ちる）', () => {
+        const r = TanaCalc.validateImportData(base({ products: [product({ extra: 1, ['__proto__']: { polluted: 1 } })] }));
+        expect(r.valid).toBe(true);
+        expect(r.data.products[0]).toEqual(product());
+        expect(r.data.stock_transactions[0]).toEqual(tx());
+        expect(r.counts).toEqual({ products: 1, stock_transactions: 1, inventory_counts: 1 - 1, settings: 0 });
+        expect(({}).polluted).toBeUndefined();
+    });
+
+    test('UT-IMP-102: products に null があっても例外にせずエラーで返す', () => {
+        const r = TanaCalc.validateImportData(base({ products: [null] }));
+        expect(r.valid).toBe(false);
+        expect(r.errors.join('\n')).toMatch(/products\[0\]/);
+    });
+
+    test('UT-IMP-103: id は文字列（英数字・ハイフン・下線の1〜64文字）', () => {
+        [1, 'a b', "p');x;//", 'x'.repeat(65)].forEach(id => {
+            expect(TanaCalc.validateImportData(base({ products: [product({ id })], stock_transactions: [] })).valid).toBe(false);
+        });
+    });
+
+    test('UT-IMP-104: 同じファイルの中の id・商品コードの重複を拒否する', () => {
+        expect(TanaCalc.validateImportData(base({ products: [product(), product({ id: 'p2' })] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ products: [product(), product({ productCode: 'P-0002' })] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ stock_transactions: [tx(), tx()] })).valid).toBe(false);
+    });
+
+    test('UT-IMP-105: 削除済みの商品とは商品コードが重なってもよい', () => {
+        const r = TanaCalc.validateImportData(base({ products: [product({ isActive: false }), product({ id: 'p2' })], stock_transactions: [] }));
+        expect(r.valid).toBe(true);
+    });
+
+    test('UT-IMP-106: 取引の型・符号・日付・参照先を検証する', () => {
+        const bad = [
+            tx({ quantity: '5' }), tx({ quantity: 1.5 }), tx({ quantity: 0 }), tx({ transactionType: 'use', quantity: 5 }),
+            tx({ transactionType: 'x]' }), tx({ date: '2026-02-30' }), tx({ expiryDate: 'tomorrow' }),
+            tx({ productId: 'nope' }), tx({ unitCost: -5 }), tx({ notes: 'あ'.repeat(1001) })
+        ];
+        bad.forEach(t => expect(TanaCalc.validateImportData(base({ stock_transactions: [t] })).valid).toBe(false));
+        // 既存 DB の商品を指すのはよい
+        expect(TanaCalc.validateImportData(base({ products: [], stock_transactions: [tx({ productId: 'old1' })] }), { existingProductIds: ['old1'] }).valid).toBe(true);
+    });
+
+    test('UT-IMP-106b: 進行中の棚卸の品目は、ファイルか既存の DB にある商品を指す（完了したものは履歴なので問わない）', () => {
+        const count = (status, productId) => ({ id: 'c1', countDate: '2026-01-01', status, createdAt: '2026-01-01T00:00:00.000Z',
+            items: [{ productId, productName: 'x', productCode: 'X', unit: '個', systemQuantity: 0, actualQuantity: 1, status: 'counted' }] });
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count('in_progress', 'zzz')] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count('in_progress', 'p1')] })).valid).toBe(true);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count('in_progress', 'old1')] }), { existingProductIds: ['old1'] }).valid).toBe(true);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count('completed', 'zzz')] })).valid).toBe(true);
+    });
+
+    test('UT-IMP-107: 商品の型・写真・名前・カテゴリを検証する', () => {
+        const bad = [
+            product({ name: '' }), product({ name: 42 }), product({ category: 'food' }),
+            product({ photo: 'x" onerror="alert(1)' }), product({ minStock: '<b>' }), product({ defaultPrice: '1' }),
+            product({ janCode: '123' }), product({ trackExpiry: 'yes' }), product({ expiryAlertDays: -1 })
+        ];
+        bad.forEach(p => expect(TanaCalc.validateImportData(base({ products: [p] })).valid).toBe(false));
+        expect(TanaCalc.validateImportData(base({ products: [product({ photo: 'data:image/jpeg;base64,/9j/4A' })] })).valid).toBe(true);
+    });
+
+    test('UT-IMP-108: 棚卸の形と進行中の数を検証する', () => {
+        const count = (over) => ({ id: 'c1', countDate: '2026-01-01', status: 'completed', items: [{ productId: 'p1', productName: '商品', systemQuantity: 3, actualQuantity: 3, status: 'counted' }], ...over });
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count()] })).valid).toBe(true);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count({ countDate: '<img>' })] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count({ id: 'c1);x(' })] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count({ items: [{ productId: 'p1', photo: 'x"' }] })] })).valid).toBe(false);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: [count({ id: 'c1', status: 'in_progress' }), count({ id: 'c2', status: 'in_progress' })] })).valid).toBe(false);
+    });
+
+    test('UT-IMP-109: 設定は決まったキーだけ形まで照合し、それ以外は落とす', () => {
+        const r = TanaCalc.validateImportData(base({ settings: {
+            business_info: { businessName: 'A', phone: '03' },
+            inventory_settings: { lowStockThreshold: 5, expiryWarningDays: 60, defaultTransactionType: 'use', scanSoundEnabled: false },
+            notification_enabled: false,
+            notification_hash: 'x',
+            ['__proto__']: { polluted: 1 },
+            last_export_time: '2026-01-01T00:00:00.000Z'
+        } }));
+        expect(r.valid).toBe(true);
+        expect(Object.keys(r.data.settings).sort()).toEqual(['business_info', 'inventory_settings', 'notification_enabled']);
+        expect(r.data.settings.notification_enabled).toBe(false);
+        const bad = TanaCalc.validateImportData(base({ settings: { inventory_settings: { defaultTransactionType: 'x]' } } }));
+        expect(bad.valid).toBe(false);
+        const bad2 = TanaCalc.validateImportData(base({ settings: { notification_enabled: 'no' } }));
+        expect(bad2.valid).toBe(false);
+    });
+
+    test('UT-IMP-110: 旧形式（配列）の設定も同じ規則で受け付ける', () => {
+        const r = TanaCalc.validateImportData(base({ settings: [{ id: 'clinic_info', value: { clinicName: 'A' } }, { id: 'evil', value: 1 }] }));
+        expect(r.valid).toBe(true);
+        expect(Object.keys(r.data.settings)).toEqual(['clinic_info']);
+    });
+
+    test('UT-IMP-111: 件数の上限とファイルの大きさ', () => {
+        expect(TanaCalc.checkImportFileSize(1024)).toBeNull();
+        expect(TanaCalc.checkImportFileSize(TanaCalc.IMPORT_MAX_FILE_BYTES + 1)).toMatch(/大きすぎ/);
+        const many = new Array(TanaCalc.IMPORT_MAX_COUNTS.inventory_counts + 1).fill(null);
+        expect(TanaCalc.validateImportData(base({ inventory_counts: many })).valid).toBe(false);
+    });
+
+    test('UT-IMP-112: エラーは先頭5件までにまとめる', () => {
+        const r = TanaCalc.validateImportData(base({ products: new Array(20).fill(null), stock_transactions: [] }));
+        expect(r.valid).toBe(false);
+        expect(r.errors.length).toBeLessThanOrEqual(5);
+    });
+
+    test('UT-IMP-113: サンプルデータは検証を通る', () => {
+        const r = TanaCalc.validateImportData(require('./sample_data.json'));
+        expect(r.errors).toEqual([]);
+        expect(r.valid).toBe(true);
     });
 });
