@@ -2,3 +2,4 @@
 *.test.js
 *.spec.js
 e2e.helpers.js
+test-fixtures/

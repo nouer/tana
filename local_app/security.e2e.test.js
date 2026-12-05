@@ -375,7 +375,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         }
         expect(EXPECTED_HEADERS['permissions-policy']).toMatch(/camera=\(self\)/);
         expect(EXPECTED_HEADERS['content-security-policy']).toMatch(/script-src 'self'(;|$)/);
-        const testFiles = ['/e2e.test.js', '/e2e.workflow.test.js', '/e2e.helpers.js', '/tana.calc.test.js', '/security.e2e.test.js'];
+        const testFiles = ['/e2e.test.js', '/e2e.workflow.test.js', '/e2e.helpers.js', '/tana.calc.test.js', '/security.e2e.test.js', '/test-fixtures/sw.origin-master.js'];
         for (const p of testFiles) {
             const res = await httpGet(BASE_URL + p);
             expect([p, res.status]).toEqual([p, 404]);
@@ -1125,6 +1125,74 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await waitToast(/事業者名|保存しました/);
         expect(await toastText()).toMatch(/事業者名/);
         expect((await dbAll('app_settings')).find(r => r.id === 'business_info')).toBeUndefined();
+    });
+
+    test('SEC-013: 改修前の Service Worker が画面をキャッシュしていても、新しい版へ更新して読み込み直すと CSP の付いた HTML になる（infra R1-1）', async () => {
+        // テストのコンテナの中に中継を立てる。127.0.0.1 は安全なコンテキストなので、Service Worker が登録できる。
+        // 「旧」では改修前の配信（セキュリティヘッダー無し・origin/master の sw.js）、「新」では今の配信をそのまま返す
+        const OLD_SW = fs.readFileSync(path.join(__dirname, 'test-fixtures', 'sw.origin-master.js'));
+        const SECURITY_HEADERS = ['content-security-policy', 'x-content-type-options', 'referrer-policy', 'x-frame-options', 'permissions-policy'];
+        let mode = 'old';
+        const upstream = new URL(BASE_URL);
+        const proxy = http.createServer((req, res) => {
+            if (mode === 'old' && req.url.split('?')[0] === '/sw.js') {
+                res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+                res.end(OLD_SW);
+                return;
+            }
+            const fwd = http.request({ host: upstream.hostname, port: upstream.port || 80, path: req.url, method: req.method,
+                headers: { ...req.headers, host: upstream.host } }, (up) => {
+                const headers = { ...up.headers };
+                if (mode === 'old') SECURITY_HEADERS.forEach(h => delete headers[h]);
+                res.writeHead(up.statusCode, headers);
+                up.pipe(res);
+            });
+            fwd.on('error', () => { res.writeHead(502); res.end(); });
+            req.pipe(fwd);
+        });
+        await new Promise(r => proxy.listen(0, '127.0.0.1', r));
+        const origin = `http://127.0.0.1:${proxy.address().port}`;
+        const swContext = await browser.createIncognitoBrowserContext();
+        try {
+            const p = await swContext.newPage();
+            p.setDefaultTimeout(30000);
+            await p.evaluateOnNewDocument(() => { window.open = () => null; });
+            await p.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+            await p.waitForFunction(() => window.appReady === true, { polling: 100 });
+            // 旧の Service Worker が画面を握り、index.html をキャッシュするまで待つ
+            await p.waitForFunction(async () => !!navigator.serviceWorker.controller
+                && !!(await caches.match('/')) && !!(await caches.match('/index.html')), { polling: 200 });
+            const oldResponse = await p.reload({ waitUntil: 'domcontentloaded' });
+            expect(oldResponse.fromServiceWorker()).toBe(true);
+            expect(oldResponse.headers()['content-security-policy']).toBeUndefined();
+
+            // 新しい版を配信する。読み込み直すと更新が見つかり、更新のバナーを押すと新しい版に替わる
+            mode = 'new';
+            await p.reload({ waitUntil: 'domcontentloaded' });
+            await p.waitForFunction(() => window.appReady === true, { polling: 100 });
+            await p.evaluate(() => navigator.serviceWorker.getRegistration().then(r => r && r.update()));
+            await p.waitForFunction(() => { const b = document.getElementById('update-banner'); return b && !b.hidden; }, { polling: 200 });
+            const navigated = p.waitForNavigation({ waitUntil: 'domcontentloaded' });
+            await p.evaluate(() => document.getElementById('update-banner').click());
+            await navigated;
+            await p.waitForFunction(() => window.appReady === true, { polling: 100 });
+            const newResponse = await p.reload({ waitUntil: 'domcontentloaded' });
+            expect(newResponse.fromServiceWorker()).toBe(true);
+            expect(newResponse.headers()['content-security-policy']).toBe(EXPECTED_HEADERS['content-security-policy']);
+            // 画面の中に入れた script も動かない（CSP が効いている）
+            const inlineRan = await p.evaluate(() => {
+                window.__inline = false;
+                const sc = document.createElement('script');
+                sc.textContent = 'window.__inline = true';
+                document.body.appendChild(sc);
+                return window.__inline;
+            });
+            expect(inlineRan).toBe(false);
+        } finally {
+            await swContext.close().catch(() => {});
+            proxy.closeAllConnections();
+            await new Promise(r => proxy.close(r));
+        }
     });
 
     test('BUG-019: 商品の検索を素早く打ち替えても、最後の条件の一覧になる（⑦）', async () => {

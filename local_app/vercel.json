@@ -15,6 +15,7 @@
   "redirects": [
     { "source": "/(.*)\\.test\\.js", "destination": "/", "permanent": false },
     { "source": "/(.*)\\.spec\\.js", "destination": "/", "permanent": false },
-    { "source": "/e2e\\.helpers\\.js", "destination": "/", "permanent": false }
+    { "source": "/e2e\\.helpers\\.js", "destination": "/", "permanent": false },
+    { "source": "/test-fixtures/(.*)", "destination": "/", "permanent": false }
   ]
 }
