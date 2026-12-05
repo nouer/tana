@@ -3,7 +3,7 @@
  * アセットキャッシュによる完全オフライン対応
  */
 
-const CACHE_NAME = 'tana-v1.0.0-1773473500';
+const CACHE_NAME = 'tana-v1.0.0-1796473166';
 
 const PRECACHE_ASSETS = [
     '/',
