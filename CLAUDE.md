@@ -50,7 +50,7 @@ tana/
 │   └── md-to-html.py          # Markdown→HTMLコンバーター
 ├── tools/                     # 開発補助ツール
 │   ├── generate_sample_data.js  # サンプルデータ生成
-│   └── take_screenshots.js    # スクリーンショット取得（非推奨：Playwright MCP使用）
+│   └── take_screenshots.js    # マニュアル等の画面写真 docs/images/*.png を撮り直す（Puppeteer＋手元のChrome）
 ├── tasks/
 │   ├── lessons.md             # バグパターン集
 │   └── walkthrough-results/   # 画面ウォークスルー結果
@@ -81,6 +81,11 @@ npm test
 
 # E2Eテスト（Docker内で実行）
 docker compose run --rm tana-test
+
+# マニュアル・紹介ページ・活用事例の画面写真を撮り直す（日本語フォントのある手元の Chrome で撮る）
+PUPPETEER_SKIP_DOWNLOAD=1 npm ci          # 初回のみ
+node tools/take_screenshots.js            # TANA_URL・CHROME_BIN・ONLY=01,uc5 で撮影先・ブラウザ・対象を変更
+bash scripts/build-docs.sh                # local_app/docs-images と各 HTML に反映
 ```
 
 ## Docker 構成
