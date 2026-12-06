@@ -96,6 +96,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
      */
     async function openFreshPage({ empty = false, allowNotify = false, url = BASE_URL, beforeLoad } = {}) {
         context = await browser.createIncognitoBrowserContext()
+            // 作成に1回失敗したときの、作り直しまでの間隔（条件の待ちではなく再試行の間隔）
             .catch(async () => { await sleep(500); return browser.createIncognitoBrowserContext(); });
         page = await context.newPage();
         page.setDefaultTimeout(20000);
@@ -127,6 +128,10 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             await reload();
         }
     }
+
+    /** アプリの読み込み・保存が終わるのを待つ（<html data-busy> が 0。script.js の trackBusy が数える） */
+    const waitIdle = () => page.waitForFunction(
+        () => (document.documentElement.dataset.busy || '0') === '0', { timeout: 20000, polling: 50 });
 
     async function waitReady() {
         await page.waitForFunction(() => window.appReady === true, { timeout: 30000, polling: 100 });
@@ -252,15 +257,15 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
     async function visitAllScreens() {
         for (const tab of ['dashboard', 'products', 'transactions', 'inventory', 'reports', 'settings']) {
             await clickTab(tab);
-            await sleep(150);
+            await waitIdle();
         }
         await clickTab('transactions');
         await clickSubTab('transactions', 'history');
-        await sleep(200);
+        await waitIdle();
         await clickTab('reports');
         for (const sub of ['report-stock', 'report-history', 'report-expiry', 'report-variance']) {
             await clickSubTab('reports', sub);
-            await sleep(200);
+            await waitIdle();
         }
     }
 
@@ -411,9 +416,17 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         // 通知を OFF・削除済みの商品・写真つきの商品を用意する
         await clickTab('settings');
         await page.evaluate(() => { const el = document.getElementById('setting-notify-enabled'); el.checked = false; el.dispatchEvent(new Event('change')); });
-        await page.waitForFunction(async () => true);
+        // 通知の設定が DB に書かれるのを待つ（change の保存は待たずに走る）
+        await page.waitForFunction(() => new Promise((resolve) => {
+            const r = indexedDB.open('TanaDB');
+            r.onsuccess = () => {
+                const q = r.result.transaction('app_settings', 'readonly').objectStore('app_settings').get('notification_enabled');
+                q.onsuccess = () => { r.result.close(); resolve(!!q.result && q.result.value === false); };
+                q.onerror = () => { r.result.close(); resolve(false); };
+            };
+            r.onerror = () => resolve(false);
+        }), { polling: 100 });
         await dbPut('products', [P({ id: 'rt_photo', productCode: 'RT-1', name: '写真つき', photo: 'data:image/png;base64,iVBORw0KGgo=' }), P({ id: 'rt_del', productCode: 'RT-2', name: '削除済み', isActive: false })]);
-        await sleep(200);
         const before = {};
         for (const s of ['products', 'stock_transactions', 'inventory_counts']) before[s] = await dbAll(s);
         await resetToast();
@@ -421,7 +434,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await waitToast(/エクスポートしました/);
         const findExport = () => fs.readdirSync(downloadDir).find(f => /^tana_export_.*\.json$/.test(f));
         const deadline = Date.now() + 15000;
-        while (!findExport() && Date.now() < deadline) await sleep(100);
+        while (!findExport() && Date.now() < deadline) await sleep(100); // ファイルが出るまでの見回りの間隔
         expect(findExport()).toBeTruthy();
         const file = path.join(downloadDir, findExport());
         const exported = JSON.parse(fs.readFileSync(file, 'utf-8'));
@@ -596,9 +609,10 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         });
         await confirmOk();
         await waitToast(/棚卸完了/);
-        await sleep(500);
+        await waitIdle();
+        // 2回目の押下が確認ダイアログを出していたら OK まで押し、それでも二重にならないことを見る
         if (await dialogOpen()) await click('#confirm-ok-btn');
-        await sleep(500);
+        await waitIdle();
         const adjusts = (await dbAll('stock_transactions')).filter(t => t.transactionType === 'adjust');
         expect(adjusts).toHaveLength(1);
         expect(adjusts[0]).toMatchObject({ productId: 'd1', quantity: 3, countId: 'dc' });
@@ -614,7 +628,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await resetToast();
         await page.evaluate(() => { const b = document.getElementById('save-receive-btn'); b.click(); b.click(); b.click(); });
         await waitToast(/記録しました/);
-        await sleep(500);
+        await waitIdle();
         expect((await dbAll('stock_transactions')).filter(t => t.productId === 's1')).toHaveLength(1);
         expect(await page.$eval('#receive-quantity', el => el.value)).toBe('');
         expect(await page.$eval('#receive-product', el => el.value)).toBe('');
@@ -654,7 +668,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             const rows = document.querySelectorAll('#stock-report-table tbody tr');
             return rows.length === 2;
         }, { polling: 100 });
-        await sleep(300);
+        await waitIdle();
         const names = await page.$$eval('#stock-report-table tbody tr', trs => trs.map(tr => tr.children[1].textContent));
         expect(names).toEqual(['B使っていない', 'Aたくさん使った']);
     });
@@ -676,7 +690,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await clickTab('settings');
         expect(await page.$eval('#business-name', el => el.value)).toBe('');
         await reload();
-        await sleep(1000);
+        await waitIdle();
         expect((await dbCounts()).products).toBe(0);
         expect(await toastText()).not.toMatch(/サンプルデータを読み込みました/);
     });
@@ -808,6 +822,9 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.waitForFunction(() => !!navigator.serviceWorker.controller, { polling: 100 });
         await reload();
         await reload();
+        // 固定の待ちを残す（何も起きないことの確認）: お知らせの確認（?_t=）の応答を Service Worker が
+        // キャッシュに入れる処理は、ページから見える印を出さない。入れないことを確かめるため、入れるなら
+        // 入り終わるだけの時間を置いてからキャッシュを見る
         await sleep(1000);
         const keys = await page.evaluate(async () => {
             const out = [];
@@ -887,12 +904,18 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             beforeLoad: (p) => p.evaluateOnNewDocument(() => {
                 // ブラウザの API だけを包み、作られたトラックを記録する（アプリの関数は差し替えない）
                 window.__tracks = [];
+                window.__gum = { calls: 0, settled: 0 };
                 const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                 navigator.mediaDevices.getUserMedia = async (c) => {
-                    await new Promise(r => setTimeout(r, 800));
-                    const s = await orig(c);
-                    s.getTracks().forEach(t => window.__tracks.push(t));
-                    return s;
+                    window.__gum.calls++;
+                    try {
+                        await new Promise(r => setTimeout(r, 800)); // 遅いカメラの起動を再現する（待ちではなく条件づくり）
+                        const s = await orig(c);
+                        s.getTracks().forEach(t => window.__tracks.push(t));
+                        return s;
+                    } finally {
+                        window.__gum.settled++;
+                    }
                 };
             })
         });
@@ -900,7 +923,9 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await click('#product-scan-fab');
         await page.waitForFunction(() => !document.getElementById('scan-overlay').hidden, { polling: 50 });
         await click('#scan-close-btn');
-        await sleep(4000);
+        // カメラの起動（getUserMedia）が成功・失敗のどちらかで終わり、できたトラックがあれば止められるのを待つ
+        await page.waitForFunction(() => window.__gum.calls > 0 && window.__gum.settled === window.__gum.calls
+            && window.__tracks.every(t => t.readyState === 'ended'), { polling: 100, timeout: 15000 });
         const states = await page.evaluate(() => window.__tracks.map(t => t.readyState));
         expect(states.filter(s => s === 'live')).toEqual([]);
     });
@@ -1019,7 +1044,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await waitToast(/エクスポートしました/);
         const findExport = () => fs.readdirSync(downloadDir).find(f => /^tana_export_.*\.json$/.test(f));
         const deadline = Date.now() + 15000;
-        while (!findExport() && Date.now() < deadline) await sleep(100);
+        while (!findExport() && Date.now() < deadline) await sleep(100); // ファイルが出るまでの見回りの間隔
         if (!findExport()) throw new Error('エクスポートのファイルが出ません');
         return path.join(downloadDir, findExport());
     }
@@ -1250,10 +1275,12 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
                 const until = Date.now() + 1500;
                 const spin = () => { if (Date.now() < until) store.get('cc-base').onsuccess = spin; };
                 spin();
+                window.__holdStarted = true;
                 tx.oncomplete = () => { req.result.close(); resolve(); };
             };
         }));
-        await sleep(100);
+        // ストアを握り始めてから2つのタブの保存を押す
+        await page.waitForFunction(() => window.__holdStarted === true, { polling: 20 });
         await Promise.all(tabs.map(p => p.evaluate(() => document.getElementById('save-receive-btn').click())));
         await holding;
         const texts = [];
@@ -1451,7 +1478,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
                 el.dispatchEvent(new Event('input'));
             }
         });
-        await sleep(1500);
+        await waitIdle();
         expect(await page.$$eval('.product-card', c => c.length)).toBeGreaterThanOrEqual(15);
     });
 });

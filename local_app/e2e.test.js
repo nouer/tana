@@ -72,7 +72,7 @@ describeE2E('Tana E2E Tests', () => {
             for (let i = 0; i < 30; i++) {
                 ip = tryResolveIpv4();
                 if (ip) break;
-                await new Promise(r => setTimeout(r, 1000));
+                await new Promise(r => setTimeout(r, 1000)); // 再試行の間隔（名前が引けたかは上の tryResolveIpv4 で見ている）
             }
             if (!ip) {
                 throw new Error(`E2E: cannot resolve '${host}' to IPv4.`);
@@ -126,7 +126,7 @@ describeE2E('Tana E2E Tests', () => {
                 loaded = true;
                 break;
             } catch (e) {
-                await new Promise(r => setTimeout(r, 2000));
+                await new Promise(r => setTimeout(r, 2000)); // 再試行の間隔（開けたかは上の goto の成否で見ている）
             }
         }
         if (!loaded) throw new Error('Could not load app');
@@ -134,6 +134,7 @@ describeE2E('Tana E2E Tests', () => {
         // ヘルパー関数を初期化
         const helpers = createHelpers(page, baseUrl);
         sleep = helpers.sleep;
+        waitIdle = helpers.waitIdle;
         markToast = helpers.markToast;
         reloadPage = helpers.reloadPage;
         switchToTab = helpers.switchToTab;
@@ -277,7 +278,6 @@ describeE2E('Tana E2E Tests', () => {
             await waitForToastDismiss();
             await reloadPage();
             await switchToTab('settings');
-            await sleep(500);
 
             // 保存された値を検証（loadSettings がどのIDにマッピングするか依存）
             const savedName = await page.evaluate(async () => {
@@ -305,6 +305,12 @@ describeE2E('Tana E2E Tests', () => {
             if (checkbox) {
                 await page.click('#setting-notify-enabled');
                 // change イベントで即保存されるため、IndexedDB に反映されているか確認
+                // （保存は data-busy に数えられないので、画面のチェックと同じ値が DB に入るのを待つ）
+                await page.waitForFunction(async () => {
+                    const checked = document.getElementById('setting-notify-enabled').checked;
+                    const rec = await getSetting('notification_enabled');
+                    return rec === checked || (rec && rec.value === checked);
+                }, { timeout: 5000, polling: 50 });
                 const saved = await page.evaluate(async () => {
                     const tx = window.db.transaction('app_settings', 'readonly');
                     const store = tx.objectStore('app_settings');
@@ -409,6 +415,18 @@ describeE2E('Tana E2E Tests', () => {
             await reloadPage();
         });
 
+        /** 商品一覧の検索とカテゴリの絞り込みを外す（前のテストの絞り込みを持ち込まない） */
+        async function resetProductFilters() {
+            await page.evaluate(() => {
+                const search = document.getElementById('product-search');
+                const category = document.getElementById('product-category-filter');
+                search.value = '';
+                category.value = '';
+                search.dispatchEvent(new Event('input'));
+            });
+            await waitIdle();
+        }
+
         test('E2E-PRD-001: 消耗品の商品登録（全フィールド入力）', async () => {
             await switchToTab('products');
 
@@ -429,17 +447,17 @@ describeE2E('Tana E2E Tests', () => {
             // 保存
             await page.click('#save-product-btn');
             await waitForToast();
-            await sleep(500);
+            await waitIdle();
 
             // 商品一覧に表示されるか確認
             await switchToTab('products');
-            await sleep(500);
             const count = await getProductCount();
             expect(count).toBeGreaterThanOrEqual(1);
         });
 
         test('E2E-PRD-002: 物販商品の登録とカテゴリフィルター確認', async () => {
             await switchToTab('products');
+            await resetProductFilters();
 
             await page.click('#add-product-btn');
             await fillProductForm({
@@ -454,13 +472,12 @@ describeE2E('Tana E2E Tests', () => {
 
             await page.click('#save-product-btn');
             await waitForToast();
-            await sleep(500);
+            await waitIdle();
 
             // カテゴリフィルターで retail を選択
             await switchToTab('products');
-            await sleep(500);
             await page.select('#product-category-filter', 'retail');
-            await sleep(500);
+            await waitIdle();
 
             // 商品一覧に retail 商品が表示されていることを確認
             const productList = await page.$eval('#product-list', el => el.innerHTML);
@@ -468,18 +485,25 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-PRD-003: 商品詳細に全フィールドが表示される', async () => {
+            // 一覧に出す商品を自分で用意する（PRD-001/002 の登録に頼らない）
+            await addProductDirectly({
+                id: 'detail_test_product',
+                productCode: 'P-DTL-001',
+                name: '詳細表示テスト商品',
+                category: 'consumable',
+                unit: '個',
+                minStock: 0
+            });
             await switchToTab('products');
-            await sleep(500);
 
             // カテゴリフィルタをリセット
-            await page.select('#product-category-filter', '');
-            await sleep(500);
+            await resetProductFilters();
 
             // 最初の商品カードをクリック
             const productCard = await page.$('.product-card');
             expect(productCard).not.toBeNull();
             await productCard.click();
-            await sleep(500);
+            await waitIdle();
 
             // 詳細オーバーレイが表示されるか確認
             const overlayVisible = await page.$eval('#product-detail-overlay', el => !el.hidden);
@@ -488,7 +512,7 @@ describeE2E('Tana E2E Tests', () => {
             // 閉じる
             const closeBtn = await page.$('#product-detail-overlay .overlay-close-btn');
             if (closeBtn) await closeBtn.click();
-            await sleep(300);
+            await page.waitForSelector('#product-detail-overlay', { hidden: true, timeout: 5000 });
         });
 
         test('E2E-PRD-004: 商品名の編集', async () => {
@@ -504,14 +528,13 @@ describeE2E('Tana E2E Tests', () => {
             });
 
             await switchToTab('products');
-            await sleep(500);
 
             // 商品フォームを直接開く（編集モード）
             await page.evaluate((id) => openProductForm(id), editProductId);
-            await sleep(1000);
 
-            // 商品名を変更
+            // 商品名を変更（商品の読み込みが終わってから。後から上書きされない）
             await page.waitForSelector('#product-form-overlay:not([hidden])', { timeout: 5000 });
+            await waitIdle();
             await page.evaluate(() => {
                 const el = document.getElementById('product-name');
                 el.value = '編集後の商品';
@@ -519,7 +542,7 @@ describeE2E('Tana E2E Tests', () => {
             });
 
             await page.evaluate(async () => await saveProduct());
-            await sleep(500);
+            await waitIdle();
 
             // 変更が反映されたか確認
             const updated = await page.evaluate(async (id) => {
@@ -541,13 +564,12 @@ describeE2E('Tana E2E Tests', () => {
             });
 
             await switchToTab('products');
-            await sleep(500);
 
             const beforeCount = await getProductCount();
 
-            // 商品詳細を開いて削除
+            // 商品詳細を開いて削除（evaluate は showProductDetail の Promise が終わるまで待つ）
             await page.evaluate((id) => showProductDetail(id), delProductId);
-            await sleep(500);
+            await page.waitForSelector('#product-detail-overlay:not([hidden])', { timeout: 5000 });
 
             // 削除ボタン
             await page.evaluate(async (id) => {
@@ -559,11 +581,9 @@ describeE2E('Tana E2E Tests', () => {
                     await dbUpdate('products', product);
                 }
             }, delProductId);
-            await sleep(300);
 
             // 一覧を更新
             await switchToTab('products');
-            await sleep(500);
 
             const afterCount = await getProductCount();
             expect(afterCount).toBe(beforeCount - 1);
@@ -581,7 +601,7 @@ describeE2E('Tana E2E Tests', () => {
             });
 
             await switchToTab('products');
-            await sleep(500);
+            await resetProductFilters();
 
             // 検索フィールドに入力
             await page.evaluate(() => {
@@ -589,7 +609,7 @@ describeE2E('Tana E2E Tests', () => {
                 el.value = 'ユニーク検索商品';
                 el.dispatchEvent(new Event('input'));
             });
-            await sleep(800);
+            await waitIdle();
 
             const listHTML = await page.$eval('#product-list', el => el.innerHTML);
             expect(listHTML).toContain('ユニーク検索商品ABC');
@@ -600,7 +620,7 @@ describeE2E('Tana E2E Tests', () => {
                 const ev = new Event('input');
                 document.getElementById('product-search').dispatchEvent(ev);
             });
-            await sleep(500);
+            await waitIdle();
         });
 
         test('E2E-PRD-007: JANコードで検索', async () => {
@@ -615,11 +635,11 @@ describeE2E('Tana E2E Tests', () => {
             });
 
             await switchToTab('products');
-            await sleep(500);
+            await resetProductFilters();
 
             await page.$eval('#product-search', el => el.value = '');
             await page.type('#product-search', '4901234567894');
-            await sleep(800);
+            await waitIdle();
 
             const listHTML = await page.$eval('#product-list', el => el.innerHTML);
             expect(listHTML).toContain('JANコード検索テスト');
@@ -629,16 +649,25 @@ describeE2E('Tana E2E Tests', () => {
             await page.evaluate(() => {
                 document.getElementById('product-search').dispatchEvent(new Event('input'));
             });
-            await sleep(500);
+            await waitIdle();
         });
 
         test('E2E-PRD-008: カテゴリフィルター', async () => {
+            // 絞り込む相手を自分で用意する（消耗品と物販を1つずつ。PRD-001/002 の登録に頼らない）
+            await addProductDirectly({
+                id: 'filter_test_consumable', productCode: 'P-FLT-001', name: 'フィルター消耗品',
+                category: 'consumable', unit: '個', minStock: 0
+            });
+            await addProductDirectly({
+                id: 'filter_test_retail', productCode: 'P-FLT-002', name: 'フィルター物販',
+                category: 'retail', unit: '個', minStock: 0
+            });
             await switchToTab('products');
-            await sleep(500);
+            await resetProductFilters();
 
             // consumable でフィルター
             await page.select('#product-category-filter', 'consumable');
-            await sleep(500);
+            await waitIdle();
 
             const consumableList = await page.$$eval('.product-card', cards =>
                 cards.map(c => c.innerHTML)
@@ -651,7 +680,7 @@ describeE2E('Tana E2E Tests', () => {
 
             // リセット
             await page.select('#product-category-filter', '');
-            await sleep(500);
+            await waitIdle();
         });
     });
 
@@ -678,14 +707,51 @@ describeE2E('Tana E2E Tests', () => {
             });
         });
 
+        /** このテスト用の商品を足す（在庫を持たせるときは入庫を DB へ直接入れる）。画面の選択肢に出すため、足したあとにタブを開き直すこと */
+        async function addOwnProduct(prefix, initialStock = 0) {
+            const id = prefix + '_' + Date.now();
+            await addProductDirectly({
+                id,
+                productCode: 'P-' + prefix.toUpperCase(),
+                name: prefix + ' の商品',
+                category: 'consumable',
+                unit: '個',
+                minStock: 0
+            });
+            if (initialStock) {
+                await addTransactionDirectly({
+                    productId: id,
+                    transactionType: 'receive',
+                    quantity: initialStock,
+                    date: '2026-01-01'
+                });
+            }
+            return id;
+        }
+
+        /** 入庫・使用・販売のフォームで1件記録し、成功のトーストを返す */
+        async function saveTxViaForm(type, productId, quantity, notes) {
+            await switchToTab('transactions');
+            await switchToSubTab('transactions', type);
+            await page.select('#' + type + '-product', productId);
+            await page.$eval('#' + type + '-quantity', el => el.value = '');
+            await page.type('#' + type + '-quantity', String(quantity));
+            await page.$eval('#' + type + '-notes', el => el.value = '');
+            await page.type('#' + type + '-notes', notes);
+            await markToast();
+            await page.click('#save-' + type + '-btn');
+            const toast = await waitForSuccessToast();
+            await waitIdle();
+            return toast;
+        }
+
         test('E2E-TXN-001: 入庫取引の登録（全フィールド）', async () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'receive');
-            await sleep(500);
 
-            // 商品選択
+            // 商品選択（期限管理の商品なので、ロット番号の欄が出るのを待つ。出し分けは data-busy に数えられない）
             await page.select('#receive-product', txTestProductId);
-            await sleep(300);
+            await page.waitForSelector('#receive-lot-number-group:not([hidden])', { timeout: 5000 });
 
             // 数量
             await page.$eval('#receive-quantity', el => el.value = '');
@@ -721,12 +787,12 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-TXN-002: 使用取引の登録', async () => {
+            // 在庫のある商品を自分で用意する（TXN-001 の入庫に頼らない。在庫が足りないと確認ダイアログが出る）
+            const productId = await addOwnProduct('tx_use', 100);
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'use');
-            await sleep(500);
 
-            await page.select('#use-product', txTestProductId);
-            await sleep(300);
+            await page.select('#use-product', productId);
 
             await page.$eval('#use-quantity', el => el.value = '');
             await page.type('#use-quantity', '10');
@@ -740,12 +806,12 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-TXN-003: 販売取引の登録', async () => {
+            // 在庫のある商品を自分で用意する（TXN-001 の入庫に頼らない）
+            const productId = await addOwnProduct('tx_sell', 100);
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'sell');
-            await sleep(500);
 
-            await page.select('#sell-product', txTestProductId);
-            await sleep(300);
+            await page.select('#sell-product', productId);
 
             await page.$eval('#sell-quantity', el => el.value = '');
             await page.type('#sell-quantity', '5');
@@ -761,11 +827,10 @@ describeE2E('Tana E2E Tests', () => {
         test('E2E-TXN-004: trackExpiry 商品でロット/使用期限フィールドが表示される', async () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'receive');
-            await sleep(500);
 
-            // trackExpiry = true の商品を選択
+            // trackExpiry = true の商品を選択（ロット番号の欄が出るのを待つ。出し分けは data-busy に数えられない）
             await page.select('#receive-product', txTestProductId);
-            await sleep(500);
+            await page.waitForSelector('#receive-lot-number-group:not([hidden])', { timeout: 5000 });
 
             // ロット番号グループの表示を確認
             const lotVisible = await page.evaluate(() => {
@@ -782,38 +847,54 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-TXN-005: 取引履歴フィルター', async () => {
+            // 入庫を自分で用意する（TXN-001 の入庫に頼らない）
+            await addTransactionDirectly({
+                productId: txTestProductId,
+                transactionType: 'receive',
+                quantity: 3,
+                date: '2026-01-02'
+            });
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'history');
-            await sleep(500);
 
             // 種別フィルターで「入庫」を選択
             await page.select('#history-type-filter', 'receive');
-            await sleep(500);
+            await waitIdle();
 
             const txCount = await getTransactionCount();
             expect(txCount).toBeGreaterThan(0);
 
             // フィルターリセット
             await page.select('#history-type-filter', '');
-            await sleep(300);
+            await waitIdle();
         });
 
         test('E2E-TXN-006: 在庫が商品カードに反映される', async () => {
+            // 自分の商品に、画面から入庫・使用・販売を記録する（TXN-001〜003 の結果に頼らない）
+            const productId = await addOwnProduct('tx_stock');
+            await saveTxViaForm('receive', productId, 100, 'E2E入庫テスト');
+            await saveTxViaForm('use', productId, 10, 'E2E使用テスト');
+            await saveTxViaForm('sell', productId, 5, 'E2E販売テスト');
             await switchToTab('products');
-            await sleep(500);
 
             // DB 上の在庫を確認（receive: +100, use: -10, sell: -5 = 85）
             const stock = await page.evaluate(async (prodId) => {
                 const txs = await dbGetByIndex('stock_transactions', 'productId', prodId);
                 return txs.reduce((sum, tx) => sum + tx.quantity, 0);
-            }, txTestProductId);
+            }, productId);
             expect(stock).toBe(85);
         });
 
         test('E2E-TXN-007: 取引履歴 商品フィルターで絞り込みができる', async () => {
+            // テスト用商品の取引を自分で用意する（TXN-001 の入庫に頼らない）
+            await addTransactionDirectly({
+                productId: txTestProductId,
+                transactionType: 'receive',
+                quantity: 4,
+                date: '2026-01-03'
+            });
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'history');
-            await sleep(500);
 
             // 商品フィルタードロップダウンに選択肢があることを確認
             const optionCount = await page.$$eval('#history-product-filter option', opts => opts.length);
@@ -821,7 +902,7 @@ describeE2E('Tana E2E Tests', () => {
 
             // テスト用商品でフィルター
             await page.select('#history-product-filter', txTestProductId);
-            await sleep(500);
+            await waitIdle();
 
             // フィルター後の表示件数を確認（表示される取引はテスト商品のもののみ）
             const rows = await page.$$eval('.transaction-item', items => items.length);
@@ -829,7 +910,7 @@ describeE2E('Tana E2E Tests', () => {
 
             // リセット
             await page.select('#history-product-filter', '');
-            await sleep(300);
+            await waitIdle();
         });
     });
 
@@ -878,13 +959,41 @@ describeE2E('Tana E2E Tests', () => {
             });
         });
 
+        /** 進行中の棚卸が無ければ画面から始め、2品目が並ぶまで待つ（前のテストが始めた棚卸に頼らない） */
+        async function ensureActiveCount() {
+            await switchToTab('inventory');
+            const hasActive = await page.evaluate(async () => (await dbGetAll('inventory_counts')).some(c => c.status === 'in_progress'));
+            if (!hasActive) {
+                await page.evaluate(() => document.getElementById('start-count-btn').click());
+                await waitIdle();
+            }
+            await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 2, { timeout: 10000 });
+        }
+
+        /** 完了済みの棚卸を DB へ直接入れ、棚卸タブを描き直す（CNT-003 の完了に頼らない） */
+        async function addCompletedCount(id) {
+            await page.evaluate(async (countId) => {
+                const count = {
+                    id: countId,
+                    countDate: '2026-01-15',
+                    status: 'completed',
+                    items: [
+                        { productId: 'cnt_prod_1', productName: '棚卸テスト商品A', productCode: 'P-CNT-001', unit: '個', systemQuantity: 20, actualQuantity: 18, status: 'counted' },
+                        { productId: 'cnt_prod_2', productName: '棚卸テスト商品B', productCode: 'P-CNT-002', unit: '本', systemQuantity: 10, actualQuantity: 10, status: 'counted' }
+                    ],
+                    createdAt: '2026-01-15T09:00:00.000Z',
+                    completedAt: '2026-01-15T10:00:00.000Z'
+                };
+                try { await dbAdd('inventory_counts', count); } catch (e) { await dbUpdate('inventory_counts', count); }
+            }, id);
+        }
+
         test('E2E-CNT-001: 新規棚卸を開始 → 商品が表示される', async () => {
             await switchToTab('inventory');
-            await sleep(500);
 
             // 棚卸開始ボタン
             await page.click('#start-count-btn');
-            await sleep(1000);
+            await waitIdle();
 
             // アクティブな棚卸セクションが表示されるか確認
             const activeVisible = await page.evaluate(() => {
@@ -901,8 +1010,8 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-CNT-002: テンキー入力 → カウント更新', async () => {
-            await switchToTab('inventory');
-            await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 2, { timeout: 10000 });
+            // 進行中の棚卸が無ければ自分で始める（CNT-001 に頼らない）
+            await ensureActiveCount();
             // 1品目めをテンキーで 18 と数える
             await page.evaluate(() => document.querySelectorAll('#active-count-section .count-item')[0].click());
             await page.waitForSelector('#numpad-overlay:not([hidden])', { timeout: 5000 });
@@ -912,6 +1021,7 @@ describeE2E('Tana E2E Tests', () => {
                 document.getElementById('numpad-confirm-btn').click();
             });
             await page.waitForSelector('#numpad-overlay', { hidden: true, timeout: 5000 });
+            await waitIdle();
             const item = await page.evaluate(async () => {
                 const active = (await dbGetAll('inventory_counts')).find(c => c.status === 'in_progress');
                 return active.items[0];
@@ -934,7 +1044,6 @@ describeE2E('Tana E2E Tests', () => {
             });
             await switchToTab('dashboard');
             await switchToTab('inventory');
-            await sleep(500);
 
             const historyHeaderCount = await page.$$eval(
                 '#tab-inventory h3',
@@ -948,32 +1057,12 @@ describeE2E('Tana E2E Tests', () => {
                 el => el.textContent
             );
             expect(emptyState).toContain('履歴がありません');
-
-            // テスト後に棚卸データを再セットアップ（後続テスト用）
-            await page.click('#start-count-btn');
-            await sleep(1000);
-            // カウント値を設定
-            await page.evaluate(async () => {
-                const counts = await dbGetAll('inventory_counts');
-                const active = counts.find(c => c.status === 'in_progress');
-                if (active && active.items) {
-                    for (const item of active.items) {
-                        item.actualQuantity = item.systemQuantity;
-                        item.status = 'counted';
-                    }
-                    await dbUpdate('inventory_counts', active);
-                }
-            });
+            // 後続のテストは、それぞれ自分で棚卸を用意する（ここで後続のための棚卸は作らない）
         });
 
         test('E2E-CNT-003: 画面で棚卸完了 → ステータスが "completed" になり、差異が調整される', async () => {
-            await switchToTab('inventory');
             // 進行中の棚卸が無ければ始める（前のテストの状態に頼らない）
-            const hasActive = await page.evaluate(async () => (await dbGetAll('inventory_counts')).some(c => c.status === 'in_progress'));
-            if (!hasActive) {
-                await page.evaluate(() => document.getElementById('start-count-btn').click());
-            }
-            await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 2, { timeout: 10000 });
+            await ensureActiveCount();
             const stockBefore = await page.evaluate(async () => {
                 const txs = await dbGetAll('stock_transactions');
                 return Object.fromEntries(['cnt_prod_1', 'cnt_prod_2'].map(id => [id, txs.filter(t => t.productId === id).reduce((s, t) => s + t.quantity, 0)]));
@@ -994,6 +1083,7 @@ describeE2E('Tana E2E Tests', () => {
                     document.getElementById('numpad-confirm-btn').click();
                 }, targets[i]);
                 await page.waitForSelector('#numpad-overlay', { hidden: true, timeout: 5000 });
+                await waitIdle();
             }
             await markToast();
             await page.evaluate(() => {
@@ -1004,6 +1094,7 @@ describeE2E('Tana E2E Tests', () => {
             await page.evaluate(() => document.getElementById('confirm-ok-btn').click());
             const toast = await waitForToast(10000);
             expect(toast).toMatch(/棚卸完了/);
+            await waitIdle();
 
             const result = await page.evaluate(async () => {
                 const counts = await dbGetAll('inventory_counts');
@@ -1019,8 +1110,9 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-CNT-005: 棚卸履歴ヘッダーが1つだけ表示される（二重表示バグ防止）', async () => {
+            // 履歴が1件以上ある状態を自分で用意する（CNT-003 の完了に頼らない）
+            await addCompletedCount('cnt_done_005');
             await switchToTab('inventory');
-            await sleep(500);
 
             const historyHeaderCount = await page.$$eval(
                 '#tab-inventory h3',
@@ -1030,10 +1122,11 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-CNT-006: 棚卸履歴に完了済み棚卸が表示される', async () => {
+            // 完了済みの棚卸を自分で用意する（CNT-003 の完了に頼らない）
+            await addCompletedCount('cnt_done_006');
             await switchToTab('inventory');
-            await sleep(500);
 
-            // 完了した棚卸が存在するはず（E2E-CNT-003 で完了済み）
+            // 完了した棚卸が履歴に出る
             const historyItems = await page.$$eval(
                 '#count-history-list .count-history-item',
                 els => els.length
@@ -1049,9 +1142,10 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-CNT-004: 棚卸差異レポートが利用可能', async () => {
+            // 完了済みの棚卸を自分で用意する（CNT-003 の完了に頼らない）
+            await addCompletedCount('cnt_done_004');
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-variance');
-            await sleep(500);
 
             // 完了した棚卸セッションが存在するか確認
             const hasSessions = await page.evaluate(async () => {
@@ -1131,7 +1225,6 @@ describeE2E('Tana E2E Tests', () => {
 
         test('E2E-DSH-001: 在庫不足アラートが表示される', async () => {
             await switchToTab('dashboard');
-            await sleep(1000);
 
             // 低在庫アラートセクションを確認
             const lowStockSection = await page.$('#low-stock-alerts');
@@ -1150,7 +1243,6 @@ describeE2E('Tana E2E Tests', () => {
 
         test('E2E-DSH-002: 使用期限アラートが表示される（期限切れロットあり）', async () => {
             await switchToTab('dashboard');
-            await sleep(1000);
 
             const expirySection = await page.$('#expiry-alerts');
             expect(expirySection).not.toBeNull();
@@ -1168,7 +1260,6 @@ describeE2E('Tana E2E Tests', () => {
 
         test('E2E-DSH-003: 最近の取引が表示される', async () => {
             await switchToTab('dashboard');
-            await sleep(1000);
 
             const recentSection = await page.$('#recent-transactions-summary');
             expect(recentSection).not.toBeNull();
@@ -1193,13 +1284,11 @@ describeE2E('Tana E2E Tests', () => {
             await clearAllData();
             await reloadPage();
             await loadSampleDataViaJS();
-            await sleep(500);
         });
 
         test('E2E-RPT-001: 在庫レポートに商品が表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-stock');
-            await sleep(500);
 
             const reportContent = await page.evaluate(() => {
                 const el = document.getElementById('subtab-report-stock');
@@ -1215,7 +1304,6 @@ describeE2E('Tana E2E Tests', () => {
         test('E2E-RPT-002: 入出庫履歴レポートに取引が表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-history');
-            await sleep(500);
 
             const reportContent = await page.evaluate(() => {
                 const el = document.getElementById('subtab-report-history');
@@ -1229,7 +1317,6 @@ describeE2E('Tana E2E Tests', () => {
         test('E2E-RPT-003: 使用期限レポートに期限管理対象商品が表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-expiry');
-            await sleep(500);
 
             const reportContent = await page.evaluate(() => {
                 const el = document.getElementById('subtab-report-expiry');
@@ -1245,7 +1332,6 @@ describeE2E('Tana E2E Tests', () => {
         test('E2E-RPT-004: 棚卸差異レポートに完了した棚卸が表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-variance');
-            await sleep(500);
 
             // サンプルデータに completed の棚卸が含まれている
             const hasSessions = await page.evaluate(async () => {
@@ -1258,7 +1344,6 @@ describeE2E('Tana E2E Tests', () => {
         test('E2E-RPT-009: 在庫レポート カテゴリフィルター', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-stock');
-            await sleep(500);
 
             // 全件数を取得
             const allRows = await page.$$eval('#stock-report-table .report-table tbody tr', rows => rows.length);
@@ -1266,7 +1351,7 @@ describeE2E('Tana E2E Tests', () => {
 
             // 消耗品でフィルター
             await page.select('#stock-report-category', 'consumable');
-            await sleep(500);
+            await waitIdle();
             const consumableRows = await page.$$eval('#stock-report-table .report-table tbody tr', rows => rows.length);
             expect(consumableRows).toBeGreaterThan(0);
             expect(consumableRows).toBeLessThan(allRows);
@@ -1281,17 +1366,16 @@ describeE2E('Tana E2E Tests', () => {
 
             // リセット
             await page.select('#stock-report-category', '');
-            await sleep(300);
+            await waitIdle();
         });
 
         test('E2E-RPT-010: 在庫レポート 並び替え', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-stock');
-            await sleep(500);
 
             // 在庫数昇順でソート
             await page.select('#stock-report-sort', 'stock-asc');
-            await sleep(500);
+            await waitIdle();
 
             const stocksAsc = await page.$$eval('#stock-report-table .report-table tbody tr', rows =>
                 rows.map(r => {
@@ -1306,7 +1390,7 @@ describeE2E('Tana E2E Tests', () => {
 
             // 在庫数降順でソート
             await page.select('#stock-report-sort', 'stock-desc');
-            await sleep(500);
+            await waitIdle();
 
             const stocksDesc = await page.$$eval('#stock-report-table .report-table tbody tr', rows =>
                 rows.map(r => {
@@ -1320,13 +1404,12 @@ describeE2E('Tana E2E Tests', () => {
 
             // リセット
             await page.select('#stock-report-sort', 'name');
-            await sleep(300);
+            await waitIdle();
         });
 
         test('E2E-RPT-011: 入出庫履歴レポート 商品フィルター', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-history');
-            await sleep(500);
 
             // 商品ドロップダウンに選択肢があることを確認
             const optionCount = await page.$$eval('#report-history-product option', opts => opts.length);
@@ -1336,7 +1419,7 @@ describeE2E('Tana E2E Tests', () => {
             const firstProductId = await page.$eval('#report-history-product option:nth-child(2)', opt => opt.value);
             const firstProductName = await page.$eval('#report-history-product option:nth-child(2)', opt => opt.textContent);
             await page.select('#report-history-product', firstProductId);
-            await sleep(500);
+            await waitIdle();
 
             // フィルター後のテーブルに商品名が含まれることを確認
             const rows = await page.$$eval('#history-report-table .report-table tbody tr', rows =>
@@ -1349,13 +1432,12 @@ describeE2E('Tana E2E Tests', () => {
 
             // リセット
             await page.select('#report-history-product', '');
-            await sleep(300);
+            await waitIdle();
         });
 
         test('E2E-RPT-012: 入出庫履歴レポート 種別フィルター', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-history');
-            await sleep(500);
 
             // 全件数を取得
             const allRows = await page.$$eval('#history-report-table .report-table tbody tr', rows => rows.length);
@@ -1363,7 +1445,7 @@ describeE2E('Tana E2E Tests', () => {
 
             // 入庫でフィルター
             await page.select('#report-history-type', 'receive');
-            await sleep(500);
+            await waitIdle();
 
             const receiveRows = await page.$$eval('#history-report-table .report-table tbody tr', rows =>
                 rows.map(r => r.cells[2] ? r.cells[2].textContent.trim() : '')
@@ -1375,7 +1457,7 @@ describeE2E('Tana E2E Tests', () => {
 
             // リセット
             await page.select('#report-history-type', '');
-            await sleep(300);
+            await waitIdle();
         });
     });
 
@@ -1390,19 +1472,19 @@ describeE2E('Tana E2E Tests', () => {
 
         test('E2E-DM-001: サンプルデータ読み込み → 商品が表示される', async () => {
             await switchToTab('settings');
-            await sleep(500);
 
             // サンプルデータを直接読み込み（confirm ダイアログを避ける）
             await loadSampleDataViaJS();
 
             await switchToTab('products');
-            await sleep(500);
 
             const count = await getProductCount();
             expect(count).toBeGreaterThanOrEqual(15);
         });
 
         test('E2E-DM-002: エクスポートのボタンで JSON がダウンロードされる', async () => {
+            // 書き出す中身（商品・設定）を自分で用意する（DM-001 の読み込みに頼らない）
+            await loadSampleDataViaJS();
             const products = await page.evaluate(async () => (await dbGetAll('products')).length);
             const { data } = await exportViaUI();
             expect(data.appName).toBe('tana');
@@ -1413,6 +1495,8 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-DM-003: 画面でエクスポート → 全削除 → インポート → データ復元', async () => {
+            // 復元する中身を自分で用意する（DM-001 の読み込みに頼らない）
+            await loadSampleDataViaJS();
             const before = await page.evaluate(async () => ({
                 products: await dbGetAll('products'),
                 transactions: await dbGetAll('stock_transactions'),
@@ -1439,6 +1523,8 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-DM-004: 画面の全データ削除（2段の確認）→ 全て空になる', async () => {
+            // 消す中身を自分で用意する（DM-003 のインポートで戻ったデータに頼らない）
+            await loadSampleDataViaJS();
             expect(await getProductCount()).toBeGreaterThan(0);
 
             await deleteAllViaUI();
@@ -1471,16 +1557,16 @@ describeE2E('Tana E2E Tests', () => {
 
         test('E2E-VAL-001: 商品名なしで保存 → エラー', async () => {
             await switchToTab('products');
-            await sleep(500);
 
             await page.click('#add-product-btn');
             await page.waitForSelector('#product-form-overlay:not([hidden])', { timeout: 5000 });
-            await sleep(300);
+            await waitIdle(); // 新規の商品コードの採番が終わってから
 
             // 名前を空のまま保存
             await page.$eval('#product-name', el => el.value = '');
+            await markToast();
             await page.click('#save-product-btn');
-            await sleep(500);
+            await waitIdle();
 
             // エラートースト または フォームが閉じないことを確認
             const toastText = await waitForToast(3000);
@@ -1494,20 +1580,17 @@ describeE2E('Tana E2E Tests', () => {
                 const overlay = document.getElementById('product-form-overlay');
                 if (overlay) overlay.hidden = true;
             });
-            await sleep(300);
         });
 
         test('E2E-VAL-002: 取引数量 0 で保存 → エラー', async () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'receive');
-            await sleep(500);
 
             // 商品を選択
             await page.evaluate(() => {
                 const el = document.getElementById('receive-product');
                 if (el && el.options.length > 1) el.selectedIndex = 1;
             });
-            await sleep(300);
 
             // 数量を 0 に設定
             await page.evaluate(() => {
@@ -1520,7 +1603,6 @@ describeE2E('Tana E2E Tests', () => {
                 const btn = document.getElementById('save-receive-btn');
                 if (btn) btn.click();
             });
-            await sleep(500);
 
             const toast = await waitForToast(3000);
             // エラーメッセージが表示されるか確認
@@ -1605,7 +1687,7 @@ describeE2E('Tana E2E Tests', () => {
             const card = await page.$('.product-card');
             if (card) {
                 await card.click();
-                await sleep(500);
+                await waitIdle();
                 const overlay = await page.$('#product-detail-overlay:not([hidden])');
                 if (overlay) {
                     const text = await page.$eval('#product-detail-overlay', el => el.textContent);
@@ -1660,7 +1742,7 @@ describeE2E('Tana E2E Tests', () => {
                     sel.dispatchEvent(new Event('change'));
                 }
             });
-            await sleep(500);
+            await waitIdle();
             const text = await page.$eval('#subtab-report-variance', el => el.textContent);
             expect(text).not.toMatch(/undefined|(?<!\w)NaN(?!\w)/);
         });
@@ -1683,7 +1765,7 @@ describeE2E('Tana E2E Tests', () => {
             const card = await page.$('.product-card');
             if (card) {
                 await card.click();
-                await sleep(500);
+                await waitIdle();
                 const overlay = await page.$('#product-detail-overlay:not([hidden])');
                 if (overlay) {
                     const text = await page.$eval('#product-detail-overlay', el => el.textContent);
@@ -1759,7 +1841,8 @@ describeE2E('Tana E2E Tests', () => {
             const item = await page.$('.count-history-item');
             if (item) {
                 await item.click();
-                await sleep(500);
+                // 履歴の詳細の読み込みは data-busy に数えられないので、オーバーレイが出るのを待つ（出なければ null のまま下で落ちる）
+                await page.waitForSelector('#count-history-detail-overlay:not([hidden])', { timeout: 5000 }).catch(() => null);
                 const overlay = await page.$('#count-history-detail-overlay:not([hidden])');
                 expect(overlay).not.toBeNull();
                 // Close the overlay
@@ -1775,7 +1858,8 @@ describeE2E('Tana E2E Tests', () => {
             const item = await page.$('.count-history-item');
             if (item) {
                 await item.click();
-                await sleep(500);
+                // 履歴の詳細の読み込みは data-busy に数えられないので、オーバーレイが出るのを待つ
+                await page.waitForSelector('#count-history-detail-overlay:not([hidden])', { timeout: 5000 });
                 const rows = await page.$$eval('#count-history-detail-items .report-table tbody tr', trs => trs.length);
                 expect(rows).toBeGreaterThan(0);
                 // Close
@@ -1786,24 +1870,23 @@ describeE2E('Tana E2E Tests', () => {
             }
         });
 
-        test('E2E-CNT-010: 未カウント品目がある状態で完了 → 確認ダイアログ表示', async () => {
-            // 新規棚卸を開始（未カウント品目がある状態）
-            await switchToTab('inventory');
-            await sleep(500);
-
-            // 既存のin_progress棚卸をクリアして新規開始
+        /** 進行中の棚卸を消して、画面から新しく始める（未カウントの品目がある状態。前のテストの棚卸に頼らない） */
+        async function startFreshCount() {
             await page.evaluate(async () => {
                 const counts = await dbGetAll('inventory_counts');
                 for (const c of counts) {
                     if (c.status === 'in_progress') await dbDelete('inventory_counts', c.id);
                 }
             });
+            await switchToTab('inventory');
             await page.click('#start-count-btn');
-            await sleep(1000);
+            await waitIdle();
+            await page.waitForFunction(async () => (await dbGetAll('inventory_counts')).some(c => c.status === 'in_progress'), { timeout: 5000, polling: 50 });
+        }
 
-            // 未カウント品目がある状態でcompleteCountを呼ぶ
-            // showConfirmを上書きしてダイアログメッセージをキャプチャ
-            const dialogMessages = await page.evaluate(async () => {
+        /** 未カウントの品目がある棚卸を完了しようとし、1つめの確認は承認・2つめ（未カウントの補完）はキャンセルする。出た確認の文言を返す */
+        async function completeCountCancellingFill() {
+            return page.evaluate(async () => {
                 const messages = [];
                 const origShowConfirm = window.showConfirm;
                 let callCount = 0;
@@ -1813,10 +1896,22 @@ describeE2E('Tana E2E Tests', () => {
                     if (callCount === 1) return Promise.resolve(true);
                     return Promise.resolve(false);
                 };
-                await completeCount();
-                window.showConfirm = origShowConfirm;
+                try {
+                    await completeCount();
+                } finally {
+                    window.showConfirm = origShowConfirm;
+                }
                 return messages;
             });
+        }
+
+        test('E2E-CNT-010: 未カウント品目がある状態で完了 → 確認ダイアログ表示', async () => {
+            // 新規棚卸を開始（未カウント品目がある状態）
+            await startFreshCount();
+
+            // 未カウント品目がある状態でcompleteCountを呼ぶ
+            // showConfirmを上書きしてダイアログメッセージをキャプチャ
+            const dialogMessages = await completeCountCancellingFill();
 
             expect(dialogMessages.length).toBe(2);
             expect(dialogMessages[1]).toContain('未カウントの商品');
@@ -1824,6 +1919,11 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-CNT-011: 確認ダイアログでキャンセル → 棚卸が完了しない', async () => {
+            // 未カウントの棚卸を自分で始め、補完の確認でキャンセルする（CNT-010 の操作に頼らない）
+            await startFreshCount();
+            const dialogMessages = await completeCountCancellingFill();
+            expect(dialogMessages.length).toBe(2);
+            await waitIdle();
             const status = await page.evaluate(async () => {
                 const counts = await dbGetAll('inventory_counts');
                 const active = counts.find(c => c.status === 'in_progress');
@@ -1833,6 +1933,8 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-CNT-012: 確認ダイアログで承認 → 理論在庫で補完され棚卸完了', async () => {
+            // 未カウントの棚卸を自分で始める（CNT-010・011 が残した棚卸に頼らない）
+            await startFreshCount();
             // activeCountIdを取得してから完了処理を実行
             const result = await page.evaluate(async () => {
                 const countId = activeCountId;
@@ -1907,8 +2009,9 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-SCAN-004: 入庫フォームのスキャンボタンでオーバーレイが開く', async () => {
-            await page.evaluate(() => switchTab('transactions'));
-            await page.evaluate(() => switchSubTab('receive'));
+            await switchToTab('transactions');
+            await switchToSubTab('transactions', 'receive');
+            await page.waitForSelector('#receive-scan-btn', { visible: true });
 
             const scanBtn = await page.$('#receive-scan-btn');
             expect(scanBtn).not.toBeNull();
@@ -1927,13 +2030,15 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-SCAN-005: 使用・販売フォームのスキャンボタンが存在する', async () => {
-            await page.evaluate(() => switchTab('transactions'));
+            await switchToTab('transactions');
 
-            await page.evaluate(() => switchSubTab('use'));
+            await switchToSubTab('transactions', 'use');
+            await page.waitForSelector('#use-scan-btn', { visible: true });
             const useBtn = await page.$('#use-scan-btn');
             expect(useBtn).not.toBeNull();
 
-            await page.evaluate(() => switchSubTab('sell'));
+            await switchToSubTab('transactions', 'sell');
+            await page.waitForSelector('#sell-scan-btn', { visible: true });
             const sellBtn = await page.$('#sell-scan-btn');
             expect(sellBtn).not.toBeNull();
         });
@@ -2052,9 +2157,11 @@ describeE2E('Tana E2E Tests', () => {
     // =========================================================================
     describe('13. 構造的整合性ガード', () => {
 
-        // E2E-SIG-002 must be first: requires evaluateOnNewDocument + page reload
-        test('E2E-SIG-002: 全getElementById呼び出しのIDがDOMに存在する', async () => {
-            // Monkey-patch getElementById and addEventListener to track behavior
+        /**
+         * getElementById と click の登録を見張る仕掛けを入れて読み込み直し、全タブ・全サブタブを開く
+         * （SIG-001・SIG-002 がそれぞれ自分で呼ぶ。仕掛けは __sig_patched で1度だけ効く）
+         */
+        async function patchAndVisitAllScreens() {
             await page.evaluateOnNewDocument(() => {
                 if (window.__sig_patched) return;
                 window.__sig_patched = true;
@@ -2092,15 +2199,17 @@ describeE2E('Tana E2E Tests', () => {
             // Subtabs: transactions
             await switchToTab('transactions');
             for (const sub of ['receive', 'use', 'sell', 'history']) {
-                await page.evaluate(s => switchSubTab('transactions', s), sub);
-                await sleep(300);
+                await switchToSubTab('transactions', sub);
             }
             // Subtabs: reports
             await switchToTab('reports');
             for (const sub of ['report-stock', 'report-history', 'report-expiry', 'report-variance']) {
-                await page.evaluate(s => switchSubTab('reports', s), sub);
-                await sleep(300);
+                await switchToSubTab('reports', sub);
             }
+        }
+
+        test('E2E-SIG-002: 全getElementById呼び出しのIDがDOMに存在する', async () => {
+            await patchAndVisitAllScreens();
 
             const nullIds = await page.evaluate(() => [...window.__nullIds]);
 
@@ -2127,7 +2236,8 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-SIG-001: 全ボタンにイベントリスナーが存在する', async () => {
-            // Uses click listener data collected by monkey-patch in SIG-002
+            // 見張りの仕掛けを自分で入れて全画面を開く（SIG-002 が集めたデータに頼らない）
+            await patchAndVisitAllScreens();
             const noListener = await page.evaluate(() => {
                 const excluded = new Set();
                 // numpad-btn: event delegation on parent
@@ -2242,7 +2352,9 @@ describeE2E('Tana E2E Tests', () => {
         });
 
         test('E2E-SIG-005: レポートテーブルの全列にデータが存在する', async () => {
-            // Sample data loaded in SIG-004; navigate to reports
+            // サンプルデータを自分で読み込む（SIG-004 の読み込みに頼らない）
+            await loadSampleDataViaJS();
+            await reloadPage();
             await switchToTab('reports');
 
             const reportTables = [
@@ -2254,8 +2366,7 @@ describeE2E('Tana E2E Tests', () => {
 
             const emptyColumns = [];
             for (const { subtab, tableId } of reportTables) {
-                await page.evaluate(s => switchSubTab(s), subtab);
-                await sleep(500);
+                await switchToSubTab('reports', subtab);
 
                 const result = await page.evaluate((tid) => {
                     const container = document.getElementById(tid);
@@ -2308,7 +2419,6 @@ describeE2E('Tana E2E Tests', () => {
                     const overlay = document.getElementById(id);
                     if (overlay) overlay.hidden = false;
                 }, id);
-                await sleep(200);
 
                 // Click the × close button
                 const closed = await page.evaluate(id => {
@@ -2319,7 +2429,7 @@ describeE2E('Tana E2E Tests', () => {
                     btn.click();
                     return { ok: overlay.hidden, reason: overlay.hidden ? '' : 'not hidden after click' };
                 }, id);
-                await sleep(300);
+                await waitIdle(); // 閉じたあとの描き直しを次のオーバーレイへ持ち込まない
 
                 if (!closed.ok) {
                     failures.push({ id, reason: closed.reason });
@@ -2430,7 +2540,6 @@ describeE2E('Tana E2E Tests', () => {
     describe('ラウンドトリップテスト', () => {
         test('E2E-PRD-RT-001: 商品フォーム全フィールドの保存→再編集→値保持', async () => {
             await switchToTab('products');
-            await sleep(500);
 
             // Open new product form
             await page.click('#add-product-btn');
@@ -2452,7 +2561,7 @@ describeE2E('Tana E2E Tests', () => {
             const toastText = await waitForToast();
             expect(toastText).toContain('登録しました');
             await waitForToastDismiss();
-            await sleep(500);
+            await waitIdle();
 
             // Find the product and open edit form
             const productId = await page.evaluate(async () => {
@@ -2465,7 +2574,7 @@ describeE2E('Tana E2E Tests', () => {
             // Open edit form
             await page.evaluate(id => openProductForm(id), productId);
             await page.waitForSelector('#product-form-overlay:not([hidden])', { timeout: 5000 });
-            await sleep(500);
+            await waitIdle(); // 編集する商品の読み込みが終わってから
 
             // Verify all field values
             const values = await page.evaluate(() => {
@@ -2516,12 +2625,10 @@ describeE2E('Tana E2E Tests', () => {
                     defaultTransactionType: 'use',
                 });
             });
-            await sleep(300);
 
             // Reload page to verify persistence and initAppSettings
             await reloadPage();
-            await switchToTab('settings');
-            await sleep(1500); // Wait for loadSettings() async to fully complete
+            await switchToTab('settings'); // loadSettings() の完了まで待つ（data-busy）
 
             // Verify values persisted in UI
             const values = await page.evaluate(() => {
@@ -2549,7 +2656,6 @@ describeE2E('Tana E2E Tests', () => {
             // Reset currentSubTab so transaction tab uses default
             await page.evaluate(() => { currentSubTab['transactions'] = null; });
             await switchToTab('transactions');
-            await sleep(500);
             const activeSubTab = await page.evaluate(() => {
                 const btn = document.querySelector('#tab-transactions .sub-tab-nav button.active');
                 return btn ? btn.dataset.subtab : null;

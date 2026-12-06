@@ -20,7 +20,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     let baseUrl;
 
     // ヘルパー関数（beforeAll後に初期化）
-    let sleep, markToast, reloadPage, switchToTab, switchToSubTab, waitForToast, waitForToastDismiss;
+    let markToast, waitIdle, reloadPage, switchToTab, switchToSubTab, waitForToast, waitForToastDismiss;
     let clearAllData, loadSampleDataViaJS, acceptConfirmDialog, cancelConfirmDialog;
     let fillProductForm, addProductDirectly, addTransactionDirectly, getProductCount, getTransactionCount;
     let exportViaUI, deleteAllViaUI, importViaUI, waitForSuccessToast;
@@ -75,7 +75,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             for (let i = 0; i < 30; i++) {
                 ip = tryResolveIpv4();
                 if (ip) break;
-                await new Promise(r => setTimeout(r, 1000));
+                await new Promise(r => setTimeout(r, 1000)); // 再試行の間隔（名前が引けたかは上の tryResolveIpv4 で見ている）
             }
             if (!ip) {
                 throw new Error(`E2E: cannot resolve '${host}' to IPv4.`);
@@ -122,7 +122,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 loaded = true;
                 break;
             } catch (e) {
-                await new Promise(r => setTimeout(r, 2000));
+                await new Promise(r => setTimeout(r, 2000)); // 再試行の間隔（開けたかは上の goto で見ている）
             }
         }
         if (!loaded) throw new Error('Could not load app');
@@ -132,7 +132,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         // ヘルパー関数を初期化
         const helpers = createHelpers(page, baseUrl);
-        sleep = helpers.sleep;
+        waitIdle = helpers.waitIdle;
         markToast = helpers.markToast;
         reloadPage = helpers.reloadPage;
         switchToTab = helpers.switchToTab;
@@ -181,7 +181,8 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 await dbClear('app_settings');
             }
         });
-        await sleep(300);
+        // リロード直後に走り出したタブの読み込みが終わるのを待つ
+        await waitIdle();
     }
 
     // =========================================================================
@@ -228,7 +229,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC1-003: 消耗品（セイリン鍼 J-15）を登録する', async () => {
             await switchToTab('products');
-            await sleep(300);
             await page.click('#add-product-btn');
 
             await fillProductForm({
@@ -256,7 +256,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC1-004: 物販商品（グルコサミンサプリ）を登録する', async () => {
             await switchToTab('products');
-            await sleep(300);
             await page.click('#add-product-btn');
 
             await fillProductForm({
@@ -282,7 +281,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC1-005: ダッシュボードに商品数が反映される', async () => {
             await switchToTab('dashboard');
-            await sleep(500);
 
             const totalProducts = await page.$eval('#dashboard-total-products', el => el.textContent.trim());
             expect(parseInt(totalProducts)).toBe(2);
@@ -331,16 +329,15 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC2-001: 消耗品を入荷する（数量200、ロットLOT-2026A、期限2027-12-31）', async () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'receive');
-            await sleep(500);
 
             await page.select('#receive-product', 'wf-prod-001');
-            await sleep(300);
 
             // trackExpiry商品を選択したらロット・期限フィールドが表示される
             await page.evaluate(() => {
                 onTransactionProductChange(document.getElementById('receive-product'), 'receive');
             });
-            await sleep(300);
+            await page.waitForSelector('#receive-lot-number-group:not([hidden])', { timeout: 5000 });
+            await page.waitForSelector('#receive-expiry-date-group:not([hidden])', { timeout: 5000 });
 
             await page.$eval('#receive-quantity', el => el.value = '');
             await page.type('#receive-quantity', '200');
@@ -376,7 +373,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC2-002: バーコードスキャンで物販を入荷する（数量20）', async () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'receive');
-            await sleep(500);
 
             // バーコードスキャンをシミュレート:
             // scanCallback を設定してから onScanSuccess を呼ぶ
@@ -395,7 +391,11 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 lastScanTime = 0;
                 onScanSuccess('4901001000081');
             });
-            await sleep(500);
+            // スキャンの後の商品の引き当ては非同期（scanCallback）。選ばれるのを待つ（選ばれなければ下の expect で落ちる）
+            await page.waitForFunction(
+                () => document.getElementById('receive-product').value === 'wf-prod-002',
+                { timeout: 5000 }
+            ).catch(() => {});
 
             // スキャン後、商品がセレクトに選択されていることを確認
             const selectedValue = await page.$eval('#receive-product', el => el.value);
@@ -417,7 +417,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC2-003: ダッシュボードに在庫合計220が反映される', async () => {
             await switchToTab('dashboard');
-            await sleep(500);
 
             const totalStock = await page.$eval('#dashboard-total-stock', el => el.textContent.trim());
             expect(parseInt(totalStock)).toBe(220);
@@ -492,10 +491,8 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC3-001: 消耗品を使用する（数量30）', async () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'use');
-            await sleep(500);
 
             await page.select('#use-product', 'wf-prod-001');
-            await sleep(200);
             await page.$eval('#use-quantity', el => el.value = '');
             await page.type('#use-quantity', '30');
 
@@ -508,10 +505,8 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC3-002: 物販を販売する（数量2）', async () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'sell');
-            await sleep(500);
 
             await page.select('#sell-product', 'wf-prod-002');
-            await sleep(200);
             await page.$eval('#sell-quantity', el => el.value = '');
             await page.type('#sell-quantity', '2');
 
@@ -523,7 +518,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC3-003: ダッシュボードに在庫数が更新される（170、18）', async () => {
             await switchToTab('dashboard');
-            await sleep(500);
 
             // 合計在庫: 170 + 18 = 188
             const totalStock = await page.$eval('#dashboard-total-stock', el => el.textContent.trim());
@@ -553,7 +547,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // ダッシュボードをリロードしてアラートを再計算
             await switchToTab('dashboard');
-            await sleep(500);
 
             // 在庫不足アラートが表示される（在庫170 < minStock200）
             const alertText = await page.$eval('#dashboard-low-stock', el => el.textContent);
@@ -562,7 +555,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC3-005: 最近の取引に2件以上表示される', async () => {
             await switchToTab('dashboard');
-            await sleep(500);
 
             const recentText = await page.$eval('#dashboard-recent', el => el.textContent);
             // 使用と販売の2取引が含まれること
@@ -641,7 +633,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC4-001: ダッシュボードに期限アラートが表示される', async () => {
             await switchToTab('dashboard');
-            await sleep(500);
 
             const alertText = await page.$eval('#dashboard-expiry', el => el.textContent);
             expect(alertText.length).toBeGreaterThan(5);
@@ -650,7 +641,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC4-002: 期限レポートにロット別ステータスが表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-expiry');
-            await sleep(500);
 
             const tableHtml = await page.$eval('#subtab-report-expiry', el => el.innerHTML);
             // ロット番号が表示されること
@@ -660,7 +650,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC4-003: 期限切れ・期限間近のバッジ色が正しい', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-expiry');
-            await sleep(500);
 
             // ステータスバッジが存在すること
             const badges = await page.$$eval(
@@ -673,7 +662,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC4-004: 期限管理OFFの商品が期限レポートに出ない', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-expiry');
-            await sleep(500);
 
             const html = await page.$eval('#subtab-report-expiry', el => el.textContent);
             expect(html).not.toContain('キネシオテーピング');
@@ -743,10 +731,10 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC5-001: 新規棚卸を開始する', async () => {
             await switchToTab('inventory');
-            await sleep(300);
 
             await page.click('#start-count-btn');
-            await sleep(1000);
+            // 棚卸の開始は runExclusive で包んだ保存（data-busy に数えられる）
+            await waitIdle();
 
             // in_progress の棚卸が作成されたことを確認
             const countStatus = await page.evaluate(async () => {
@@ -769,7 +757,8 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // openNumpad を直接呼び出してテンキーを開く
             await page.evaluate((idx) => openNumpad(idx), itemIndex);
-            await sleep(500);
+            // テンキーは品目を読み込んでから開く（開かなければ下の expect で落ちる）
+            await page.waitForSelector('#numpad-overlay:not([hidden])', { timeout: 5000 }).catch(() => {});
 
             // テンキーが開くことを確認
             const numpadVisible = await page.$eval('#numpad-overlay', el => !el.hidden);
@@ -779,14 +768,15 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.click('[data-numpad="1"]');
             await page.click('[data-numpad="6"]');
             await page.click('[data-numpad="5"]');
-            await sleep(200);
 
             const display = await page.$eval('#numpad-display', el => el.textContent);
             expect(display).toBe('165');
 
             // 確定
             await page.click('#numpad-confirm-btn');
-            await sleep(500);
+            // 確定は runExclusive の保存。保存できたらテンキーが閉じる
+            await page.waitForSelector('#numpad-overlay', { hidden: true, timeout: 5000 });
+            await waitIdle();
 
             // DBに保存されたことを確認
             const item = await page.evaluate(async () => {
@@ -810,7 +800,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             expect(itemIndex).toBeGreaterThanOrEqual(0);
 
             await page.evaluate((idx) => openNumpad(idx), itemIndex);
-            await sleep(500);
+            await page.waitForSelector('#numpad-overlay:not([hidden])', { timeout: 5000 }).catch(() => {});
 
             const numpadVisible = await page.$eval('#numpad-overlay', el => !el.hidden);
             expect(numpadVisible).toBe(true);
@@ -818,13 +808,14 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             // テンキーで20を入力
             await page.click('[data-numpad="2"]');
             await page.click('[data-numpad="0"]');
-            await sleep(200);
 
             const display = await page.$eval('#numpad-display', el => el.textContent);
             expect(display).toBe('20');
 
             await page.click('#numpad-confirm-btn');
-            await sleep(500);
+            // 確定は runExclusive の保存。保存できたらテンキーが閉じる
+            await page.waitForSelector('#numpad-overlay', { hidden: true, timeout: 5000 });
+            await waitIdle();
 
             const item = await page.evaluate(async () => {
                 const counts = await dbGetAll('inventory_counts');
@@ -843,8 +834,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             // completeCount() を呼び出す（showConfirm()がPromise返却でブロックするため、awaitしない）
             await page.evaluate(() => { completeCount(); });
             // 棚卸完了確認ダイアログ
-            await acceptConfirmDialog();
-            await sleep(1000);
+            await acceptConfirmDialog(); // 中で waitIdle（completeCount は runExclusive で包まれている）
 
             // ステータスがcompletedになっていることを確認
             const countStatus = await page.evaluate(async () => {
@@ -862,7 +852,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC5-005: 棚卸履歴に完了済みセッションが表示される', async () => {
             await switchToTab('inventory');
-            await sleep(500);
 
             const historyText = await page.$eval('#count-history-list', el => el.textContent);
             expect(historyText.length).toBeGreaterThan(5);
@@ -871,7 +860,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC5-006: 差異レポートでセッションを選択して差異が表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-variance');
-            await sleep(500);
 
             // セッション選択ドロップダウンにオプションがあることを確認
             const options = await page.$$eval('#variance-session-select option', opts =>
@@ -886,7 +874,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             });
             if (firstValue) {
                 await page.select('#variance-session-select', firstValue);
-                await sleep(500);
+                await waitIdle();
 
                 // テーブルに差異が表示されること
                 const tableHtml = await page.$eval('#subtab-report-variance', el => el.innerHTML);
@@ -908,7 +896,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC6-001: 在庫レポートに全商品一覧が表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-stock');
-            await sleep(500);
 
             const rows = await page.$$eval(
                 '#subtab-report-stock table tbody tr',
@@ -920,7 +907,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC6-002: カテゴリフィルタで消耗品のみ/物販のみを表示する', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-stock');
-            await sleep(300);
 
             // 全件数を取得
             const allRows = await page.$$eval(
@@ -930,7 +916,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // 消耗品フィルタ
             await page.select('#stock-report-category', 'consumable');
-            await sleep(500);
+            await waitIdle();
             const consumableRows = await page.$$eval(
                 '#subtab-report-stock table tbody tr',
                 els => els.length
@@ -940,7 +926,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // 物販フィルタ
             await page.select('#stock-report-category', 'retail');
-            await sleep(500);
+            await waitIdle();
             const retailRows = await page.$$eval(
                 '#subtab-report-stock table tbody tr',
                 els => els.length
@@ -953,17 +939,16 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // フィルタリセット
             await page.select('#stock-report-category', '');
-            await sleep(300);
+            await waitIdle();
         });
 
         test('WF-UC6-003: ソートで在庫数昇順/降順を切り替える', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-stock');
-            await sleep(300);
 
             // 在庫数昇順
             await page.select('#stock-report-sort', 'stock-asc');
-            await sleep(500);
+            await waitIdle();
             const ascValues = await page.$$eval(
                 '#subtab-report-stock table tbody tr td:nth-child(4)',
                 cells => cells.map(c => parseInt(c.textContent.replace(/[^0-9-]/g, '')) || 0)
@@ -976,7 +961,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // 在庫数降順
             await page.select('#stock-report-sort', 'stock-desc');
-            await sleep(500);
+            await waitIdle();
             const descValues = await page.$$eval(
                 '#subtab-report-stock table tbody tr td:nth-child(4)',
                 cells => cells.map(c => parseInt(c.textContent.replace(/[^0-9-]/g, '')) || 0)
@@ -991,7 +976,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC6-004: 取引履歴レポートの種別フィルタ', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-history');
-            await sleep(500);
 
             // 全取引数
             const allRows = await page.$$eval(
@@ -1002,7 +986,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // 種別フィルタ: 入庫のみ
             await page.select('#report-history-type', 'receive');
-            await sleep(500);
+            await waitIdle();
             const receiveRows = await page.$$eval(
                 '#subtab-report-history table tbody tr',
                 els => els.length
@@ -1012,13 +996,12 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // フィルタリセット
             await page.select('#report-history-type', '');
-            await sleep(300);
+            await waitIdle();
         });
 
         test('WF-UC6-005: 期限レポートにロット情報とステータスバッジが表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-expiry');
-            await sleep(500);
 
             const tableHtml = await page.$eval('#subtab-report-expiry', el => el.innerHTML);
             expect(tableHtml).toContain('LOT-');
@@ -1027,7 +1010,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC6-006: 差異レポートにセッションが表示される', async () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-variance');
-            await sleep(500);
 
             // サンプルデータに棚卸データがあるのでセッション選択肢がある
             const options = await page.$$eval('#variance-session-select option', opts =>
@@ -1083,7 +1065,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
         test('WF-UC7-004: 復元後のダッシュボードが正常に表示される', async () => {
             await reloadPage();
             await switchToTab('dashboard');
-            await sleep(500);
 
             const totalProducts = await page.$eval('#dashboard-total-products', el => el.textContent.trim());
             expect(parseInt(totalProducts)).toBeGreaterThan(0);
@@ -1141,7 +1122,6 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC8-001: 商品名で検索してフィルタ結果を確認する', async () => {
             await switchToTab('products');
-            await sleep(500);
 
             // 全件数確認
             const allCount = await getProductCount();
@@ -1153,7 +1133,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.$eval('#product-search', el => {
                 el.dispatchEvent(new Event('input', { bubbles: true }));
             });
-            await sleep(500);
+            await waitIdle();
 
             // 検索結果を確認（UI上の表示数）
             const visibleText = await page.$eval('#tab-products', el => el.textContent);
@@ -1164,19 +1144,18 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 el.value = '';
                 el.dispatchEvent(new Event('input', { bubbles: true }));
             });
-            await sleep(300);
+            await waitIdle();
         });
 
         test('WF-UC8-002: JANコードで検索して結果が表示される', async () => {
             await switchToTab('products');
-            await sleep(300);
 
             await page.$eval('#product-search', el => el.value = '');
             await page.type('#product-search', '4901001000081');
             await page.$eval('#product-search', el => {
                 el.dispatchEvent(new Event('input', { bubbles: true }));
             });
-            await sleep(500);
+            await waitIdle();
 
             const visibleText = await page.$eval('#tab-products', el => el.textContent);
             expect(visibleText).toContain('グルコサミンサプリ');
@@ -1186,38 +1165,36 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 el.value = '';
                 el.dispatchEvent(new Event('input', { bubbles: true }));
             });
-            await sleep(300);
+            await waitIdle();
         });
 
         test('WF-UC8-003: カテゴリフィルタで消耗品/物販を切り替える', async () => {
             await switchToTab('products');
-            await sleep(300);
 
             // 消耗品フィルタ
             await page.select('#product-category-filter', 'consumable');
-            await sleep(500);
+            await waitIdle();
             const tabTextConsumable = await page.$eval('#tab-products', el => el.textContent);
             expect(tabTextConsumable).toContain('セイリン鍼');
             expect(tabTextConsumable).toContain('アルコール綿');
 
             // 物販フィルタ
             await page.select('#product-category-filter', 'retail');
-            await sleep(500);
+            await waitIdle();
             const tabTextRetail = await page.$eval('#tab-products', el => el.textContent);
             expect(tabTextRetail).toContain('グルコサミンサプリ');
 
             // フィルタリセット
             await page.select('#product-category-filter', '');
-            await sleep(300);
+            await waitIdle();
         });
 
         test('WF-UC8-004: 商品を編集して名前を変更する', async () => {
             await switchToTab('products');
-            await sleep(500);
 
             // 商品詳細をJS直接呼び出しで表示
+            // evaluate は showProductDetail の Promise（読み込みと表示）が終わるまで待つ
             await page.evaluate(() => showProductDetail('wf-srch-001'));
-            await sleep(500);
 
             // 詳細オーバーレイが開くことを確認
             const detailVisible = await page.$eval('#product-detail-overlay', el => !el.hidden);
@@ -1225,7 +1202,9 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // 編集ボタンをクリック
             await page.click('#product-detail-edit-btn');
-            await sleep(500);
+            // 編集フォームは商品の読み込み（data-busy に数えられる）が終わってから値が入る
+            await page.waitForSelector('#product-form-overlay:not([hidden])', { timeout: 5000 });
+            await waitIdle();
 
             // 商品名を変更
             await page.$eval('#product-name', el => el.value = '');
@@ -1247,18 +1226,20 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
         test('WF-UC8-005: 商品を削除する（論理削除、isActive=false）', async () => {
             await switchToTab('products');
-            await sleep(300);
 
             const countBefore = await getProductCount();
 
             // 商品詳細を表示
             await page.evaluate(() => showProductDetail('wf-srch-002'));
-            await sleep(500);
+            await page.waitForSelector('#product-detail-overlay:not([hidden])', { timeout: 5000 });
 
             // 削除ボタンをクリック
             await page.click('#product-detail-delete-btn');
             await acceptConfirmDialog();
-            await sleep(500);
+            // deleteProduct は data-busy に数えられないので、削除のトーストと詳細が閉じるのを待つ
+            const toast = await waitForToast(10000);
+            expect(toast).toMatch(/商品を削除しました/);
+            await page.waitForSelector('#product-detail-overlay', { hidden: true, timeout: 5000 });
 
             // 商品数が1減っていることを確認
             const countAfter = await getProductCount();

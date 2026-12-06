@@ -32,6 +32,7 @@ E2E の共通の作法:
 
 - ブラウザは `--unsafely-treat-insecure-origin-as-secure` で、テストのオリジン（http）を安全なコンテキストとして扱う。Service Worker・カメラの API が本番と同じ条件で動く
 - ページは隠しのコンテキストで開く。既定のコンテキストでは https への自動昇格で読み込みが終わらないことがある
+- 固定の時間を待たない。読み込み・保存の終わりは `waitIdle()`（`<html data-busy>` が 0。`script.js` の `trackBusy` が数える）、画面の変化は `waitForSelector`・`waitForFunction`、保存はトーストの文言か DB の値で待つ。固定の待ちを残すのは「何も起きないこと」を確かめるときと、接続の再試行の間隔だけで、1か所ずつ理由をコメントする
 - 保存の確認は `waitForSuccessToast`（印より後に出た成功のトーストだけを通す）か、保存された値で行う。「何かトーストが出た」だけでは確かめない
 - エクスポートはボタンを押してダウンロードされたファイルを読み、インポートはファイル選択と確認の OK、全削除は2段の確認を画面で行う（`exportViaUI`・`importViaUI`・`deleteAllViaUI`）
 
@@ -601,7 +602,7 @@ E2E の共通の作法:
 ### 4.0 概要
 
 - **テストファイル**: `local_app/security.e2e.test.js`
-- **テスト数**: 36件（SEC 11件・BUG 25件）
+- **テスト数**: 45件（SEC 13件・BUG 29件・LOW 3件）
 - **動かし方**: 各テストは新しいブラウザコンテキスト（`createIncognitoBrowserContext`。IndexedDB と Service Worker が空）で動く。本番の HTML のまま動かし、テストの側で要素やアプリの関数を足さない・差し替えない
 - **飛ばす条件**: `E2E_APP_IP`・`E2E_APP_HOST` のどちらも無ければ飛ばす（他の E2E と同じ）
 - **ヘッダーの正**: SEC-004 は `local_app/vercel.json` の `headers` を読み、nginx の応答と照らし合わせる

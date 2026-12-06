@@ -50,9 +50,23 @@ function createHelpers(page, baseUrl) {
             : { id: null, seq: 0 }));
     }
 
-    /** 短い待機 */
+    /**
+     * 固定の時間だけ待つ。条件を待てるときは使わない（waitIdle・waitForSelector・waitForFunction・トーストを待つ）。
+     * 残してよいのは「何も起きないこと」を確かめる待ちと、waitUntil の見回りの間隔だけ
+     */
     function sleep(ms) {
         return new Promise(r => setTimeout(r, ms));
+    }
+
+    /**
+     * アプリの読み込み・保存が終わるのを待つ（<html data-busy> が 0。script.js の trackBusy が数える）。
+     * タブの切り替え・一覧の描き直し・商品の詳細とフォームの読み込み・runExclusive の保存を含む
+     */
+    async function waitIdle(timeout = 15000) {
+        await page.waitForFunction(
+            () => (document.documentElement.dataset.busy || '0') === '0',
+            { timeout, polling: 50 }
+        );
     }
 
     /** ページをリロードし、アプリの初期化完了まで待つ */
@@ -77,7 +91,7 @@ function createHelpers(page, baseUrl) {
                 switchTab(name);
             }
         }, tabName);
-        await sleep(500);
+        await waitIdle();
     }
 
     /** サブタブ切り替え */
@@ -87,7 +101,7 @@ function createHelpers(page, baseUrl) {
                 switchSubTab(parent, sub);
             }
         }, parentTab, subTabName);
-        await sleep(300);
+        await waitIdle();
     }
 
     /**
@@ -138,7 +152,6 @@ function createHelpers(page, baseUrl) {
                 await dbClear('app_settings');
             }
         });
-        await sleep(300);
     }
 
     /** サンプルデータを JS から読み込み */
@@ -173,35 +186,37 @@ function createHelpers(page, baseUrl) {
                 }
             }
         });
-        await sleep(300);
     }
 
     /** 確認ダイアログ（カスタム overlay）の OK を押す */
     async function acceptConfirmDialog() {
         try {
             await page.waitForSelector('#confirm-dialog:not([hidden])', { timeout: 3000 });
-            await page.click('#confirm-ok-btn');
-            await sleep(300);
         } catch (e) {
-            // ダイアログが表示されない場合は無視
+            return; // ダイアログが表示されない場合は無視
         }
+        await page.click('#confirm-ok-btn');
+        await page.waitForSelector('#confirm-dialog', { hidden: true, timeout: 5000 });
+        await waitIdle();
     }
 
     /** 確認ダイアログ（カスタム overlay）のキャンセルを押す */
     async function cancelConfirmDialog() {
         try {
             await page.waitForSelector('#confirm-dialog:not([hidden])', { timeout: 3000 });
-            await page.click('#confirm-cancel-btn');
-            await sleep(300);
         } catch (e) {
-            // ignore
+            return; // ダイアログが表示されない場合は無視
         }
+        await page.click('#confirm-cancel-btn');
+        await page.waitForSelector('#confirm-dialog', { hidden: true, timeout: 5000 });
+        await waitIdle();
     }
 
     /** 商品フォームを開いてフィールドに入力する */
     async function fillProductForm(fields) {
         await page.waitForSelector('#product-form-overlay:not([hidden])', { timeout: 5000 });
-        await sleep(300);
+        // 編集は商品の読み込み、新規は商品コードの採番が終わってから入れる（後から上書きされない）
+        await waitIdle();
 
         if (fields.name) {
             await page.$eval('#product-name', el => el.value = '');
@@ -233,7 +248,7 @@ function createHelpers(page, baseUrl) {
         if (fields.trackExpiry) {
             const checked = await page.$eval('#product-track-expiry', el => el.checked);
             if (!checked) await page.click('#product-track-expiry');
-            await sleep(300); // Wait for change event to show expiryAlertDays group
+            await page.waitForSelector('#expiry-alert-days-group:not([hidden])', { timeout: 5000 });
         }
         if (fields.expiryAlertDays !== undefined) {
             await page.$eval('#product-expiry-alert-days', (el, v) => el.value = v, String(fields.expiryAlertDays));
@@ -261,7 +276,6 @@ function createHelpers(page, baseUrl) {
             p.isActive = p.isActive !== undefined ? p.isActive : true;
             try { await dbAdd('products', p); } catch (e) { await dbUpdate('products', p); }
         }, product);
-        await sleep(100);
     }
 
     /** 取引を IndexedDB に直接追加 */
@@ -271,7 +285,6 @@ function createHelpers(page, baseUrl) {
             t.createdAt = t.createdAt || new Date().toISOString();
             try { await dbAdd('stock_transactions', t); } catch (e) { await dbUpdate('stock_transactions', t); }
         }, tx);
-        await sleep(100);
     }
 
     /** 条件が成り立つまで待つ（Node 側の条件。固定の待ちの代わり） */
@@ -279,7 +292,7 @@ function createHelpers(page, baseUrl) {
         const deadline = Date.now() + timeout;
         while (Date.now() < deadline) {
             if (await fn()) return;
-            await sleep(100);
+            await sleep(100); // 見回りの間隔（条件は上の fn で見ている）
         }
         throw new Error(label + 'が ' + timeout + 'ms 以内に成り立ちませんでした');
     }
@@ -360,6 +373,7 @@ function createHelpers(page, baseUrl) {
 
     return {
         sleep,
+        waitIdle,
         markToast,
         reloadPage,
         switchToTab,

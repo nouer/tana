@@ -85,11 +85,23 @@ async function runExclusive(key, fn, button) {
     busyActions.add(key);
     if (button) button.disabled = true;
     try {
-        return await fn();
+        return await trackBusy(fn());
     } finally {
         busyActions.delete(key);
         if (button) button.disabled = false;
     }
+}
+
+/** 走っている読み込み・保存の数。<html data-busy> に写す（0 が「描き終わった」印。E2E はこれを待つ） */
+let busyCount = 0;
+function setBusy(delta) {
+    busyCount += delta;
+    document.documentElement.dataset.busy = String(busyCount);
+}
+/** 読み込み・保存の Promise を数えに入れる（終わったら、失敗しても数から外す） */
+function trackBusy(promise) {
+    setBusy(1);
+    return Promise.resolve(promise).finally(() => setBusy(-1));
 }
 
 /** 写真を img に入れる（src はプロパティで入れ、表示してよい data URL だけ） */
@@ -401,26 +413,15 @@ function switchTab(tabName) {
     });
 
     // Load tab data
-    switch (tabName) {
-        case 'dashboard':
-            loadDashboard();
-            break;
-        case 'products':
-            loadProducts();
-            break;
-        case 'transactions':
-            loadTransactionTab();
-            break;
-        case 'inventory':
-            loadInventoryTab();
-            break;
-        case 'reports':
-            loadReports(currentSubTab['reports'] || 'report-stock');
-            break;
-        case 'settings':
-            loadSettings();
-            break;
-    }
+    const loaders = {
+        dashboard: () => loadDashboard(),
+        products: () => loadProducts(),
+        transactions: () => loadTransactionTab(),
+        inventory: () => loadInventoryTab(),
+        reports: () => loadReports(currentSubTab['reports'] || 'report-stock'),
+        settings: () => loadSettings(),
+    };
+    trackBusy(loaders[tabName]()).catch(err => console.error('Failed to load tab:', err));
 
     // Update URL without reload
     const url = new URL(window.location);
@@ -440,9 +441,9 @@ function switchTab(tabName) {
 function switchSubTab(parentTab, subTabName) {
     const shown = showSubTab(parentTab, subTabName);
     if (parentTab === 'reports') {
-        loadReports(shown);
+        trackBusy(loadReports(shown)).catch(err => console.error('Failed to load report:', err));
     } else if (parentTab === 'transactions' && shown === 'history') {
-        loadTransactionHistory();
+        trackBusy(loadTransactionHistory()).catch(err => console.error('Failed to load history:', err));
     }
     return shown;
 }
@@ -604,7 +605,7 @@ function openProductForm(productId) {
         // Edit mode: load product data
         titleEl.textContent = '商品編集';
         const openedFor = editingProductId;
-        dbGet('products', editingProductId).then(product => {
+        trackBusy(dbGet('products', editingProductId).then(product => {
             if (!product || editingProductId !== openedFor) return;
             setVal('product-code', product.productCode);
             setVal('product-name', product.name);
@@ -636,7 +637,7 @@ function openProductForm(productId) {
         }).catch(err => {
             console.error('Failed to load product:', err);
             showToast('商品の読み込みに失敗しました', 'error');
-        });
+        }));
     } else {
         // New mode: 既存の P-NNNN の最大値＋1（1回だけ数える）
         titleEl.textContent = '商品登録';
@@ -647,14 +648,14 @@ function openProductForm(productId) {
         if (codeField) {
             codeField.value = '';
             codeField.readOnly = false;
-            dbGetAll('products').then(products => {
+            trackBusy(dbGetAll('products').then(products => {
                 if (editingProductId !== null || overlay.hidden || codeField.value !== '') return;
                 try {
                     codeField.value = window.TanaCalc.generateProductCode(products.map(p => p.productCode));
                 } catch (err) {
                     showToast(err.message + '。商品コードを入力してください', 'error');
                 }
-            }).catch(err => console.error('Failed to generate product code:', err));
+            }).catch(err => console.error('Failed to generate product code:', err)));
         }
     }
 
@@ -947,7 +948,12 @@ function clearPhoto() {
 }
 
 function filterProducts() {
-    loadProducts();
+    trackBusy(loadProducts()).catch(err => console.error('Failed to load products:', err));
+}
+
+/** イベントから呼ぶ読み込みを数えに入れる（data-busy。E2E が描き終わりを待てるように） */
+function tracked(loader) {
+    return () => trackBusy(loader()).catch(err => console.error('Failed to load:', err));
 }
 
 // =============================================================================
@@ -2952,7 +2958,7 @@ function initActionDelegation() {
         if (actionEl) {
             switch (actionEl.dataset.action) {
                 case 'show-product':
-                    if (actionEl.dataset.id) showProductDetail(actionEl.dataset.id);
+                    if (actionEl.dataset.id) trackBusy(showProductDetail(actionEl.dataset.id)).catch(err => console.error('Failed to show product:', err));
                     return;
                 case 'show-count-history':
                     if (actionEl.dataset.countId) showCountHistoryDetail(actionEl.dataset.countId);
@@ -2973,7 +2979,7 @@ function initActionDelegation() {
             }
         }
         const item = e.target.closest('[data-product-id]');
-        if (item && item.dataset.productId) showProductDetail(item.dataset.productId);
+        if (item && item.dataset.productId) trackBusy(showProductDetail(item.dataset.productId)).catch(err => console.error('Failed to show product:', err));
     });
 }
 
@@ -3009,7 +3015,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (reportsTabEl) {
         reportsTabEl.querySelectorAll('.sub-tab-nav button').forEach(btn => {
             btn.addEventListener('click', () => {
-                loadReports(btn.dataset.subtab);
+                trackBusy(loadReports(btn.dataset.subtab)).catch(err => console.error('Failed to load report:', err));
             });
         });
     }
@@ -3092,7 +3098,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     ['history-date-from', 'history-date-to', 'history-product-filter', 'history-type-filter'].forEach(id => {
         const el = document.getElementById(id);
         if (el) {
-            el.addEventListener('change', loadTransactionHistory);
+            el.addEventListener('change', tracked(loadTransactionHistory));
         }
     });
 
@@ -3286,29 +3292,29 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Report history filter listeners
     const reportHistoryFrom = document.getElementById('report-history-date-from');
     if (reportHistoryFrom) {
-        reportHistoryFrom.addEventListener('change', () => loadHistoryReport());
+        reportHistoryFrom.addEventListener('change', tracked(loadHistoryReport));
     }
     const reportHistoryTo = document.getElementById('report-history-date-to');
     if (reportHistoryTo) {
-        reportHistoryTo.addEventListener('change', () => loadHistoryReport());
+        reportHistoryTo.addEventListener('change', tracked(loadHistoryReport));
     }
 
     // Stock report filter listeners
     ['stock-report-category', 'stock-report-sort'].forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.addEventListener('change', () => loadStockReport());
+        if (el) el.addEventListener('change', tracked(loadStockReport));
     });
 
     // History report filter listeners
     ['report-history-product', 'report-history-type'].forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.addEventListener('change', () => loadHistoryReport());
+        if (el) el.addEventListener('change', tracked(loadHistoryReport));
     });
 
     // Variance report selector listener
     const varianceSelector = document.getElementById('variance-session-select');
     if (varianceSelector) {
-        varianceSelector.addEventListener('change', () => loadVarianceReport());
+        varianceSelector.addEventListener('change', tracked(loadVarianceReport));
     }
 
     // Scan buttons within transaction forms
