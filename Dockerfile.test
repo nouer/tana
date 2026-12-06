@@ -1,6 +1,9 @@
-FROM node:18-alpine
+# 版は digest で固定する（更新手順は CLAUDE.md の「テスト用イメージの版の更新」）
+FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e
 
 # Install Chromium and dependencies for Puppeteer
+# apk の版は固定しない（alpine の安定版の倉庫は古い版を消すので、固定するとビルドが壊れる）。
+# どの版で回したかは scripts/test.sh の「ブラウザの版」がログへ出す
 RUN apk add --no-cache \
       bash \
       chromium \

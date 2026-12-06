@@ -104,6 +104,8 @@ step() {
 # 同じフォルダから並行して起こしても、プロジェクト・サブネットが重ならないこと（テスト自体は走らせない）
 step "並行実行の分離" bash scripts/test_isolation.sh
 step "テスト用コンテナのビルド" docker compose build tana-test tana-app
+# chromium は apk で版を固定していないので、どの版で回したかをログへ残す
+step "ブラウザの版" docker compose run --rm --no-deps tana-test sh -c 'chromium-browser --version; node --version'
 # 期限の日数はタイムゾーンでずれやすいので、UTC より西（ロサンゼルス）でもユニットを回す
 step "ユニット（America/Los_Angeles）" docker compose run --rm -e TZ=America/Los_Angeles tana-test npx jest --selectProjects unit --coverage=false
 # ユニット（tana.calc.test.js）＋ E2E（e2e.test.js・e2e.workflow.test.js・security.e2e.test.js）

@@ -5,7 +5,7 @@
 ### テスト環境
 - ユニットテスト: Jest
 - E2Eテスト: Puppeteer + Jest
-- 実行環境: Docker コンテナ (Node.js)。テスト用イメージ（`Dockerfile.test`）は `tzdata` を入れ、依存は `npm ci` で `package-lock.json` どおりに入れる
+- 実行環境: Docker コンテナ (Node.js)。テスト用イメージ（`Dockerfile.test`）は `tzdata` を入れ、依存は `npm ci` で `package-lock.json` どおりに入れる。`Dockerfile`・`Dockerfile.test` の FROM は digest で、CI の actions はコミット SHA で固定する（更新手順は `CLAUDE.md` の「テスト用イメージの版の更新」）
 - テストコマンド: `npm test` (UT), `docker compose run --rm tana-test` (E2E)
 - まとめて回す入口: `bash scripts/test.sh`（下の「テストの実行」）
 
@@ -17,15 +17,16 @@
 | `npm run test:unit` | ユニットだけ |
 | `npm run test:unit:tz` | `TZ=America/Los_Angeles` でユニットだけ（カバレッジなし） |
 | `docker compose run --rm tana-test` | コンテナの中で `npm test`。`tana-app` のヘルスチェックが通ってから始まる。Chrome のため `shm_size: 1gb`、`/tmp` はメモリ（tmpfs）に置く |
-| `bash scripts/test.sh` | 次の3段を順に回す。1段ごとに `TEST_TIMEOUT_SEC`（既定 900 秒）の期限を付け、超えたら止めて失敗にする。終わったら `docker compose down` で片付ける |
+| `bash scripts/test.sh` | 次の5段を順に回す。1段ごとに `TEST_TIMEOUT_SEC`（既定 900 秒）の期限を付け、超えたら止めて失敗にする。終わったら `docker compose down` で片付ける |
 | CI（`.github/workflows/test.yml`） | push と pull_request で `bash scripts/test.sh` を回す。ジョブの期限は30分 |
 
 `scripts/test.sh` の段:
 
 1. 並行実行の分離（`scripts/test_isolation.sh`）: 同じフォルダから test.sh を2つ並行して起こし、Compose のプロジェクト名・サブネットが別になり、終わったらサブネットの予約が消えることを確かめる（テストは走らせない）
 2. テスト用コンテナのビルド（`tana-test`・`tana-app`）
-3. ユニット（America/Los_Angeles）: 期限の日数はタイムゾーンでずれやすいので、UTC より西でもユニットを回す
-4. ユニット＋E2E: `e2e.test.js`・`e2e.workflow.test.js`・`security.e2e.test.js`
+3. ブラウザの版: chromium と node の版をログへ出す（apk の chromium は版を固定していないため、どの版で回したかを残す）
+4. ユニット（America/Los_Angeles）: 期限の日数はタイムゾーンでずれやすいので、UTC より西でもユニットを回す
+5. ユニット＋E2E: `e2e.test.js`・`e2e.workflow.test.js`・`security.e2e.test.js`
 
 E2E の共通の作法:
 

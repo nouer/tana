@@ -110,6 +110,10 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
   - `build.sh` — `tana-app` + `tana-app-public` のビルド＆起動。version.js をローカルで生成
   - `rebuild.sh` — 既存コンテナ停止 → テストコンテナ含む全サービスを強制リビルド（テストコンテナはビルドのみ、起動は `tana-app` + `tana-app-public`）。version.js を Docker 内で生成。空きポート自動選択
 
+## テスト用イメージの版の更新
+
+`Dockerfile`（`nginx:alpine`）・`Dockerfile.test`（`node:18-alpine`）の FROM はタグに digest を添えて固定し、CI の `actions/checkout` もコミット SHA で固定している（行末のコメントが版）。上げるときは、`docker pull nginx:alpine` などで新しいイメージを取り、`docker image inspect --format '{{index .RepoDigests 0}}' nginx:alpine` で出た `sha256:…` を FROM の `@` の後ろへ書き換える。actions は `gh api repos/actions/checkout/git/ref/tags/<版>` の `object.sha` に替え、コメントの版も直す。書き換えたら `bash scripts/test.sh` を通してからコミットする。apk のパッケージ（chromium など）は版を固定しない（alpine の倉庫が古い版を消すため）。代わりに `scripts/test.sh` の「ブラウザの版」の段がログへ chromium と node の版を出す。
+
 ## Service Worker キャッシュ戦略
 
 - **Cache-first + network fallback**: fetch 時にキャッシュを優先、ミス時にネットワークへフォールバック
