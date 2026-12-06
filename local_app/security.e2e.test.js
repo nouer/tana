@@ -2,6 +2,7 @@
  * security.e2e.test.js - インポート検証・描画の安全化・配信ヘッダー・不具合修正の E2E テスト
  * 各テストは新しいブラウザコンテキスト（IndexedDB・Service Worker が空）で動かす。
  * 本番の HTML のまま動かし、テストの側で要素やアプリの関数を足さない・差し替えない。
+ * 例外は、カメラを使わないための外部ライブラリ html5-qrcode の差し替え（FAKE_SCANNER_LIB）と、ブラウザの API を包むことだけ。
  *
  * 仕様トレーサビリティ: docs/test_specification.md（3.x セキュリティ・不具合修正）
  */
@@ -48,6 +49,36 @@ function isoDaysFromToday(n, tzDate) {
 const P = (o) => ({ id: 'p1', productCode: 'C-1', name: 'テスト商品', category: 'retail', unit: '個', minStock: 0, isActive: true, trackExpiry: false, ...o });
 const T = (o) => ({ id: 't1', productId: 'p1', transactionType: 'receive', quantity: 1, date: '2026-12-01', lotNumber: '', expiryDate: '', notes: '', createdAt: '2026-12-01T00:00:00.000Z', ...o });
 const fileOf = (o) => ({ appName: 'tana', version: '1.0.0', exportedAt: '2026-12-01T00:00:00.000Z', products: [], stock_transactions: [], inventory_counts: [], settings: {}, ...o });
+/**
+ * html5-qrcode の代わりに配る偽のライブラリ（カメラを使わない）。
+ * start に渡された読み取り成功の関数を覚え、window.__scan.read(code) で呼ぶ。
+ * window.__scan.deny を true にすると、start がカメラの許可の拒否（NotAllowedError）で失敗する
+ */
+const FAKE_SCANNER_LIB = `
+window.Html5QrcodeSupportedFormats = { EAN_13: 9, EAN_8: 10 };
+window.__scan = { starts: 0, stops: 0, running: false, deny: false, onSuccess: null,
+    read: function (code) { if (!window.__scan.onSuccess) throw new Error('scanner not started'); window.__scan.onSuccess(code, {}); } };
+window.Html5Qrcode = function Html5Qrcode(id, config) { this.id = id; this.config = config; };
+window.Html5Qrcode.prototype.start = function (camera, config, onSuccess) {
+    window.__scan.starts++;
+    if (window.__scan.deny) {
+        var err = new Error('Permission denied'); err.name = 'NotAllowedError';
+        return Promise.reject(err);
+    }
+    window.__scan.running = true;
+    window.__scan.onSuccess = onSuccess;
+    return Promise.resolve();
+};
+window.Html5Qrcode.prototype.stop = function () {
+    if (!window.__scan.running) return Promise.reject(new Error('not running'));
+    window.__scan.running = false;
+    window.__scan.stops++;
+    return Promise.resolve();
+};
+`;
+const JAN_KNOWN = '4900000000016';    // テストで登録する商品の JAN（チェックデジットは正しい・サンプルに無い）
+const JAN_UNKNOWN = '4900000000023';  // どの商品にも無い JAN
+
 const XSS = (label) => `<img src=x onerror="window.__x.push('${label}')">`;
 const ATTR = (label) => `x" onerror="window.__x.push('${label}')`;
 
@@ -93,8 +124,10 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
      * @param {boolean} [opts.allowNotify]
      * @param {string} [opts.url]
      * @param {Function} [opts.beforeLoad]
+     * @param {boolean} [opts.fakeScanner] - lib/html5-qrcode.min.js を偽のライブラリ（FAKE_SCANNER_LIB）に替えて配る。
+     *   本物のカメラを使わずに、読み取り成功の呼び出し口（start に渡された関数）を window.__scan.read で呼べる
      */
-    async function openFreshPage({ empty = false, allowNotify = false, url = BASE_URL, beforeLoad } = {}) {
+    async function openFreshPage({ empty = false, allowNotify = false, url = BASE_URL, beforeLoad, fakeScanner = false } = {}) {
         context = await browser.createIncognitoBrowserContext()
             // 作成に1回失敗したときの、作り直しまでの間隔（条件の待ちではなく再試行の間隔）
             .catch(async () => { await sleep(500); return browser.createIncognitoBrowserContext(); });
@@ -103,11 +136,18 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.setViewport({ width: 1280, height: 900 });
         pageErrors = [];
         page.on('pageerror', e => pageErrors.push(e.message));
-        if (!allowNotify) {
+        if (fakeScanner) {
+            // Service Worker のキャッシュから本物のライブラリが出ないよう、ページの取得は SW を通さない
+            await page.setBypassServiceWorker(true);
+        }
+        if (!allowNotify || fakeScanner) {
             await page.setRequestInterception(true);
             page.on('request', req => {
-                if (new URL(req.url()).pathname === '/notify.html') req.abort();
-                else req.continue();
+                const pathname = new URL(req.url()).pathname;
+                if (!allowNotify && pathname === '/notify.html') req.abort();
+                else if (fakeScanner && pathname === '/lib/html5-qrcode.min.js') {
+                    req.respond({ status: 200, contentType: 'application/javascript', body: FAKE_SCANNER_LIB });
+                } else req.continue();
             });
         }
         await page.evaluateOnNewDocument(() => {
@@ -1465,6 +1505,238 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.$eval('#product-min-stock', el => { el.value = ''; });
         await save(/更新しました/);
         expect(await minStockOf('n0')).toBe(4);
+    });
+
+    // =========================================================================
+    // SCN: カメラのクイックスキャン（偽の html5-qrcode で読み取り成功を起こす）
+    // =========================================================================
+
+    /** スキャナーを開き、偽のカメラが動き始めるのを待つ */
+    async function openScannerBy(buttonSel) {
+        await click(buttonSel);
+        await page.waitForFunction(() => !document.getElementById('scan-overlay').hidden && window.__scan.running, { polling: 50 });
+    }
+
+    async function openScannerPage() {
+        await openFreshPage({ fakeScanner: true });
+        // サンプルの上に、JAN を持つ商品を1件足す（スキャンは読み取ったときに DB を引くので再読み込みは要らない）
+        await dbPut('products', [P({ id: 'scan1', productCode: 'SC-1', name: 'スキャン商品', janCode: JAN_KNOWN })]);
+        await waitIdle();
+    }
+
+    test('SCN-001: ダッシュボードの「スキャンで入庫」「スキャンで使用」で読めた JAN の商品が選ばれる', async () => {
+        await openScannerPage();
+        for (const [btn, type] of [['#quick-scan-receive', 'receive'], ['#quick-scan-use', 'use']]) {
+            await clickTab('dashboard');
+            await resetToast();
+            await openScannerBy(btn);
+            await page.evaluate(code => window.__scan.read(code), JAN_KNOWN);
+            await waitToast(/スキャン商品 を選択しました/);
+            await page.waitForFunction(t => !document.getElementById('tab-transactions').hidden
+                && !document.getElementById(`subtab-${t}`).hidden
+                && document.getElementById(`${t}-product`).value === 'scan1', { polling: 50 }, type);
+            expect(await page.evaluate(() => document.getElementById('scan-overlay').hidden)).toBe(true);
+            expect(await page.evaluate(() => window.__scan.running)).toBe(false);
+            // 2回目の読み取りの間隔の制限（同じ JAN を2秒以内）に掛からないよう、時計を進めておく
+            await page.evaluate(() => { const real = Date.now; const offset = 3000; Date.now = () => real() + offset; });
+        }
+    });
+
+    test('SCN-002: 未登録の JAN は登録の案内を出し、OK で JAN を入れた新規登録を開く。壊れた JAN は案内せずに知らせる', async () => {
+        await openScannerPage();
+        await clickTab('products');
+        await resetToast();
+        await openScannerBy('#product-scan-fab');
+        // チェックデジットの合わない JAN: エラーのトーストを出し、スキャナーは開いたまま
+        await page.evaluate(() => window.__scan.read('4900000000017'));
+        await waitToast(/無効なバーコードです: 4900000000017/);
+        expect(await page.evaluate(() => !document.getElementById('scan-overlay').hidden && window.__scan.running)).toBe(true);
+        expect(await dialogOpen()).toBe(false);
+
+        await page.evaluate(code => window.__scan.read(code), JAN_UNKNOWN);
+        await waitDialog();
+        expect(await page.$eval('#confirm-message', el => el.textContent)).toContain(`JANコード「${JAN_UNKNOWN}」の商品が見つかりません`);
+        expect(await page.evaluate(() => document.getElementById('scan-overlay').hidden)).toBe(true);
+        await click('#confirm-ok-btn');
+        await page.waitForFunction(code => !document.getElementById('product-form-overlay').hidden
+            && document.getElementById('product-form-title').textContent === '商品登録'
+            && document.getElementById('product-jan-code').value === code, { polling: 50 }, JAN_UNKNOWN);
+        await waitIdle();
+        expect(await page.$eval('#product-jan-code', el => el.value)).toBe(JAN_UNKNOWN);
+    });
+
+    test('SCN-003: 商品の画面のスキャンで読めた JAN は詳細を開き、続けて同じ JAN を2秒以内に読んでも二重に開かない', async () => {
+        await openScannerPage();
+        await clickTab('products');
+        await openScannerBy('#product-scan-fab');
+        await page.evaluate(code => window.__scan.read(code), JAN_KNOWN);
+        await page.waitForFunction(() => !document.getElementById('product-detail-overlay').hidden
+            && (document.querySelector('#product-detail-info h2') || {}).textContent === 'スキャン商品', { polling: 50 });
+        await click('#close-product-detail');
+        await page.waitForFunction(() => document.getElementById('product-detail-overlay').hidden, { polling: 50 });
+
+        // すぐに開き直して同じ JAN を読む: 読み飛ばし、スキャナーは開いたまま（詳細も確認も出ない）
+        await openScannerBy('#product-scan-fab');
+        await resetToast();
+        await page.evaluate(code => window.__scan.read(code), JAN_KNOWN);
+        await waitIdle();
+        expect(await page.evaluate(() => ({
+            scanOpen: !document.getElementById('scan-overlay').hidden,
+            running: window.__scan.running,
+            detailOpen: !document.getElementById('product-detail-overlay').hidden,
+            dialogOpen: !document.getElementById('confirm-dialog').hidden,
+            toast: document.getElementById('toast-text').textContent
+        }))).toEqual({ scanOpen: true, running: true, detailOpen: false, dialogOpen: false, toast: '' });
+
+        // 2秒を過ぎれば、同じ JAN をもう一度読める（時計を進めて確かめる）
+        await page.evaluate(() => { const real = Date.now; Date.now = () => real() + 2500; });
+        await page.evaluate(code => window.__scan.read(code), JAN_KNOWN);
+        await page.waitForFunction(() => !document.getElementById('product-detail-overlay').hidden
+            && document.getElementById('scan-overlay').hidden, { polling: 50 });
+    });
+
+    test('SCN-004: カメラの許可が拒まれたら知らせ、別の条件でのやり直しはしない', async () => {
+        await openScannerPage();
+        await page.evaluate(() => { window.__scan.deny = true; });
+        await clickTab('products');
+        await resetToast();
+        await click('#product-scan-fab');
+        await waitToast(/カメラの使用が許可されていません/);
+        await waitIdle();
+        expect(await page.evaluate(() => window.__scan.starts)).toBe(1);
+        expect(await page.evaluate(() => window.__scan.running)).toBe(false);
+        // 閉じるボタンで閉じられる
+        await click('#scan-close-btn');
+        await page.waitForFunction(() => document.getElementById('scan-overlay').hidden, { polling: 50 });
+    });
+
+    // =========================================================================
+    // GAP: 動いているのにテストが無かった操作（第2回の監査で洗い出したもの）
+    // =========================================================================
+
+    test('GAP-001: 設定の「サンプルデータ読み込み」は確認の後にサンプルを足し、既存の商品は消さない', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'mine', productCode: 'M-1', name: '自分の商品' })]);
+        await reload();
+        await clickTab('settings');
+        await resetToast();
+        await click('#load-sample-data-btn');
+        await waitDialog();
+        expect(await page.$eval('#confirm-message', el => el.textContent)).toMatch(/サンプルデータをインポートします/);
+        await click('#confirm-ok-btn');
+        await waitToast(/インポート完了: 商品\d+件/);
+        await waitIdle();
+        const products = await dbAll('products');
+        const sample = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample_data.json'), 'utf-8'));
+        expect(products.map(p => p.id).sort()).toEqual(['mine', ...sample.products.map(p => p.id)].sort());
+        // 画面の件数の表示も追従する
+        await page.waitForFunction(n => document.getElementById('setting-data-counts').textContent.includes(`商品: ${n} 件`),
+            { polling: 100 }, sample.products.length + 1);
+        // キャンセルすれば何も書かない
+        const before = await dbCounts();
+        await click('#load-sample-data-btn');
+        await waitDialog();
+        await click('#confirm-cancel-btn');
+        await waitIdle();
+        expect(await dbCounts()).toEqual(before);
+    });
+
+    test('GAP-002: ダッシュボードのバックアップの案内は、未エクスポートと31日以上前で出し、30日以内なら出さない', async () => {
+        const reminder = async () => {
+            await clickTab('dashboard');
+            await waitIdle();
+            return page.$eval('#dashboard-backup-reminder', el => ({ hidden: el.hidden, text: el.textContent }));
+        };
+        await openFreshPage({ empty: true });
+        expect(await reminder()).toEqual({ hidden: false, text: expect.stringMatching(/まだデータのバックアップが行われていません/) });
+
+        const daysAgo = (n) => new Date(Date.now() - n * 24 * 60 * 60 * 1000).toISOString();
+        await dbPut('app_settings', [{ id: 'last_export_time', value: daysAgo(31) }]);
+        expect(await reminder()).toEqual({ hidden: false, text: expect.stringMatching(/最後のエクスポートから 31 日経過しています/) });
+
+        await dbPut('app_settings', [{ id: 'last_export_time', value: daysAgo(30) }]);
+        expect((await reminder()).hidden).toBe(true);
+
+        // 画面からエクスポートすれば消え、設定画面に最終エクスポートの日時が出る
+        await dbPut('app_settings', [{ id: 'last_export_time', value: daysAgo(100) }]);
+        expect((await reminder()).hidden).toBe(false);
+        await exportViaButton();
+        expect(await page.$eval('#setting-last-export', el => el.textContent)).toMatch(/^最終エクスポート: \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
+        expect((await reminder()).hidden).toBe(true);
+    });
+
+    test('GAP-003: ダッシュボードの「棚卸開始」で棚卸の画面へ移り、進行中の棚卸ができる', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'qc1', productCode: 'QC-1' })]);
+        await dbPut('stock_transactions', [T({ id: 'qc1r', productId: 'qc1', quantity: 7 })]);
+        await reload();
+        await click('#quick-start-count');
+        await page.waitForFunction(() => !document.getElementById('tab-inventory').hidden
+            && document.querySelectorAll('#active-count-section .count-item').length === 1, { polling: 100 });
+        await waitIdle();
+        const counts = await dbAll('inventory_counts');
+        expect(counts).toHaveLength(1);
+        expect(counts[0]).toMatchObject({ status: 'in_progress' });
+        expect(counts[0].items).toEqual([expect.objectContaining({ productId: 'qc1', systemQuantity: 7 })]);
+    });
+
+    test('GAP-004: ダッシュボードの登録商品数・在庫総数のカードで、商品一覧・在庫一覧レポートへ移る', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'nv1', productCode: 'NV-1', name: '移動テスト' })]);
+        await dbPut('stock_transactions', [T({ id: 'nv1r', productId: 'nv1', quantity: 3 })]);
+        await reload();
+        await page.waitForFunction(() => document.getElementById('dashboard-total-stock').textContent === '3', { polling: 100 });
+        await page.evaluate(() => document.getElementById('dashboard-total-products').closest('.summary-item').click());
+        await page.waitForFunction(() => !document.getElementById('tab-products').hidden
+            && !!document.querySelector('.product-card[data-id="nv1"]'), { polling: 100 });
+
+        // 在庫総数: 前に別のレポートを開いていても、在庫一覧を開く
+        await clickTab('reports');
+        await clickSubTab('reports', 'report-history');
+        await waitIdle();
+        await clickTab('dashboard');
+        await waitIdle();
+        await page.evaluate(() => document.getElementById('dashboard-total-stock').closest('.summary-item').click());
+        await page.waitForFunction(() => !document.getElementById('tab-reports').hidden
+            && !document.getElementById('subtab-report-stock').hidden
+            && !!document.querySelector('#stock-report-table tr[data-product-id="nv1"]'), { polling: 100 });
+    });
+
+    test('GAP-005: 入出庫の履歴と入出庫履歴レポートは、期間（開始日・終了日を含む）で絞り込む', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'hp', productCode: 'HP-1', name: '期間テスト' })]);
+        await dbPut('stock_transactions', [
+            T({ id: 'h1', productId: 'hp', date: '2026-11-01', notes: 'd1101' }),
+            T({ id: 'h2', productId: 'hp', date: '2026-11-15', notes: 'd1115' }),
+            T({ id: 'h3', productId: 'hp', date: '2026-11-30', notes: 'd1130' })
+        ]);
+        await reload();
+        const setDate = (sel, v) => page.$eval(sel, (el, val) => {
+            el.value = val;
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }, v);
+
+        await clickTab('transactions');
+        await clickSubTab('transactions', 'history');
+        await page.waitForFunction(() => document.querySelectorAll('#transaction-list .transaction-item').length === 3, { polling: 100 });
+        await setDate('#history-date-from', '2026-11-15');
+        await waitIdle();
+        await setDate('#history-date-to', '2026-11-30');
+        await waitIdle();
+        expect(await page.$$eval('#transaction-list .tx-notes', els => els.map(e => e.textContent))).toEqual(['d1130', 'd1115']);
+        await setDate('#history-date-to', '2026-11-15');
+        await waitIdle();
+        expect(await page.$$eval('#transaction-list .tx-notes', els => els.map(e => e.textContent))).toEqual(['d1115']);
+
+        await clickTab('reports');
+        await clickSubTab('reports', 'report-history');
+        await waitIdle();
+        await setDate('#report-history-date-from', '2026-11-01');
+        await waitIdle();
+        await setDate('#report-history-date-to', '2026-11-15');
+        await waitIdle();
+        const notes = await page.$$eval('#history-report-table tbody tr', rows => rows.map(r => r.children[5].textContent).sort());
+        expect(notes).toEqual(['d1101', 'd1115']);
     });
 
     test('BUG-019: 商品の検索を素早く打ち替えても、最後の条件の一覧になる（⑦）', async () => {
