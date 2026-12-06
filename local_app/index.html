@@ -476,7 +476,8 @@
         <h3>在庫管理設定</h3>
         <div class="form-group">
           <label for="setting-low-stock-threshold">在庫不足アラート閾値（デフォルト）</label>
-          <input type="number" id="setting-low-stock-threshold" min="0" value="0">
+          <input type="number" id="setting-low-stock-threshold" min="0" value="0" aria-describedby="setting-low-stock-threshold-hint">
+          <p id="setting-low-stock-threshold-hint" class="form-hint">最低在庫数を入れていない商品に使います。</p>
         </div>
         <div class="form-group">
           <label for="default-expiry-alert-days">使用期限アラート日数（デフォルト）</label>

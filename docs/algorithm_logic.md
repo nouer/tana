@@ -808,6 +808,37 @@ END FUNCTION
 
 ## 4. ダッシュボードアルゴリズム
 
+### 4.0 最低在庫数と在庫の状態 (`resolveMinStock`・`isBelowMinStock`・`getStockStatus`)
+
+**ファイル**: `local_app/tana.calc.js`
+
+在庫不足の判定は、ダッシュボード・商品カード・商品詳細・在庫一覧レポートの4か所で同じ関数を使う。
+
+**最低在庫数の決め方** (`resolveMinStock(product, threshold)`):
+
+| 順 | 値 | 採用する条件 |
+|---|-----|------------|
+| 1 | 商品の `minStock` | 0〜999999 の整数（**0 も有効**） |
+| 2 | 在庫設定の `lowStockThreshold` | 商品の `minStock` が未設定（`undefined`・`null`・空文字）で、閾値が 0〜999999 の整数 |
+| 3 | 0 | 上のどれにも当たらない |
+
+商品の `minStock` が未設定でなく壊れている（数でない・範囲外・真偽値）ときは、閾値に置き換えず 0 とする（改修前の `Number(minStock) || 0` と同じ）。
+
+**判定**:
+```
+isBelowMinStock(stock, minStock) = stock < minStock          // 等しいときは足りている
+getStockStatus(stock, minStock)  = stock <= 0 なら 'out'（欠品）
+                                   isBelowMinStock なら 'low'（不足）
+                                   それ以外 'normal'（正常）
+```
+
+| 在庫 | 最低在庫数 | getStockStatus | isBelowMinStock |
+|-----|-----------|----------------|-----------------|
+| 5 | 5 | normal | false |
+| 4 | 5 | low | true |
+| 0 | 5 | out | true |
+| 0 | 0 | out | false |
+
 ### 4.1 低在庫アラート判定 (`getLowStockAlerts`)
 
 **ファイル**: `local_app/tana.calc.js`
@@ -815,21 +846,22 @@ END FUNCTION
 **入力**:
 - `products`: Array — 商品マスタ配列（各商品に `id`, `minStock` プロパティ）
 - `stockMap`: Object — `{ productId: currentStock }` 形式の在庫マップ
+- `threshold`: number（省略可） — 在庫設定の `lowStockThreshold`。最低在庫数を持たない商品に使う
 
 **出力**:
 - `Array` — 在庫が最小在庫数を下回る商品の配列
 
 **アルゴリズム**:
 ```
-FUNCTION getLowStockAlerts(products, stockMap)
+FUNCTION getLowStockAlerts(products, stockMap, threshold)
     IF products が配列でない OR stockMap が falsy THEN
         RETURN []
     END IF
 
     RETURN products を以下の条件でフィルタ:
         currentStock = stockMap[product.id] が存在すれば その値、なければ 0
-        minStock = Number(product.minStock) OR 0
-        条件: currentStock < minStock
+        minStock = resolveMinStock(product, threshold)
+        条件: isBelowMinStock(currentStock, minStock)   // currentStock < minStock。欠品も含む
 END FUNCTION
 ```
 
@@ -842,14 +874,14 @@ END FUNCTION
 | P-0002 | 10 | 10 | 正常（10 < 10 → false） |
 | P-0003 | 0 | 0 | 正常（0 < 0 → false） |
 | P-0004 | 3 | (未定義) | アラート（0 < 3） |
-| P-0005 | (未設定) | 5 | 正常（5 < 0 → false） |
+| P-0005 | (未設定) | 5 | 閾値 0 なら正常（5 < 0 → false）、閾値 6 ならアラート（5 < 6） |
 
 **エッジケース**:
 | 入力 | 出力 | 理由 |
 |------|------|------|
 | `products=null` | `[]` | 配列でない |
 | `stockMap=null` | `[]` | falsy |
-| `product.minStock=undefined` | 0 として扱う | `Number(undefined) \|\| 0` |
+| `product.minStock=undefined` | 閾値を使う（閾値が無い・壊れていれば 0） | `resolveMinStock` |
 | `stockMap に product.id が存在しない` | currentStock=0 | `undefined !== undefined → false` で 0 |
 
 ---
@@ -1864,11 +1896,12 @@ END FUNCTION
 
 **出力**:
 - `Array<{productId, productName, productCode, category, currentStock, minStock, unit, status}>`
-  - `status`: `'zero'`（在庫0以下）、`'low'`（在庫が最小在庫以下）、`'normal'`
+  - `status`: `'zero'`（在庫0以下）、`'low'`（在庫が最低在庫数より少ない）、`'normal'`
+  - `minStock` は `resolveMinStock` で決めた値（商品に無ければ閾値）
 
 **アルゴリズム**:
 ```
-FUNCTION buildStockSummaryReport(products, transactions)
+FUNCTION buildStockSummaryReport(products, transactions, threshold)
     IF products が配列でない THEN
         RETURN []
     END IF
@@ -1878,7 +1911,7 @@ FUNCTION buildStockSummaryReport(products, transactions)
 
     RETURN products.map:
         currentStock = stockMap[product.id] が存在すれば その値、なければ 0
-        minStock = Number(product.minStock) OR 0
+        minStock = resolveMinStock(product, threshold)
 
         productId:    product.id
         productName:  product.name
@@ -1887,9 +1920,8 @@ FUNCTION buildStockSummaryReport(products, transactions)
         currentStock: currentStock
         minStock:     minStock
         unit:         product.unit OR ''
-        status:       currentStock <= 0 なら 'zero'、
-                      currentStock <= minStock なら 'low'、
-                      それ以外 'normal'
+        status:       getStockStatus(currentStock, minStock) の 'out' を 'zero' と読み替える
+                      （0 以下は 'zero'、currentStock < minStock なら 'low'、それ以外 'normal'）
 END FUNCTION
 ```
 
@@ -2307,7 +2339,10 @@ part2 = Math.random() → 0.7382... → "0.7382...".toString(36) → "0.q8f..." 
 | 16 | `calculateVariance` | 3.1 | なし |
 | 17 | `generateVarianceReport` | 3.2 | `calculateVariance` |
 | 18 | `buildAdjustmentTransactions` | 3.3 | `calculateVariance` |
-| 19 | `getLowStockAlerts` | 4.1 | なし |
+| 19 | `getLowStockAlerts` | 4.1 | `resolveMinStock`, `isBelowMinStock` |
+| 19a | `resolveMinStock` | 4.0 | なし |
+| 19b | `isBelowMinStock` | 4.0 | なし |
+| 19c | `getStockStatus` | 4.0 | `isBelowMinStock` |
 | 20 | `getExpiryAlerts` | 4.2 | `resolveExpiryAlertDays`, `getExpiryStatus`, `daysUntilExpiry` |
 | 21 | `validateJanCode` | 5.1 | なし |
 | 22 | `validateProduct` | 5.2 | `validateJanCode` |
@@ -2325,7 +2360,7 @@ part2 = Math.random() → 0.7382... → "0.7382...".toString(36) → "0.q8f..." 
 | 34 | `searchProducts` | 8.1 | なし |
 | 35 | `sortProducts` | 8.2 | なし |
 | 36 | `filterByCategory` | 8.3 | なし |
-| 37 | `buildStockSummaryReport` | 9.1 | `buildStockMap` |
+| 37 | `buildStockSummaryReport` | 9.1 | `buildStockMap`, `resolveMinStock`, `getStockStatus` |
 | 38 | `buildTransactionReport` | 9.2 | なし |
 | 39 | `buildExpiryReport` | 9.3 | `buildLotBalanceMap`, `resolveExpiryAlertDays`, `getExpiryStatus`, `daysUntilExpiry` |
 | 40 | `buildVarianceReport` | 9.4 | `generateVarianceReport` → `calculateVariance` |

@@ -197,6 +197,17 @@ E2E の共通の作法:
 | UT-DSH-003 | getExpiryAlerts 期限切れ・警告を検出 | expired商品1件を返す |
 | UT-DSH-004 | getExpiryAlerts 期限問題なし → 空配列 | 全ロット期限内 → 空配列 |
 
+### 1.9a 在庫不足の判定と最低在庫数の既定 (UT-LOW)
+
+| ID | テスト内容 | 期待結果 |
+|----|-----------|---------|
+| UT-LOW-001 | getStockStatus | 0 以下は out、在庫 < 最低在庫数は low、在庫 = 最低在庫数は normal |
+| UT-LOW-002 | isBelowMinStock | `<` で判定（等しいときは false） |
+| UT-LOW-003 | resolveMinStock | 自前の値（0 を含む）→ 未設定なら閾値 → 閾値も壊れていれば 0。壊れた自前の値は 0 |
+| UT-LOW-004 | getLowStockAlerts の境界と閾値 | 在庫 = 最低在庫数は出さない。自前の値の無い商品は閾値で判定、自前の 0 は出さない |
+| UT-LOW-005 | buildStockSummaryReport の境界と閾値 | 境界は normal、最低在庫の列に閾値を出す |
+| UT-LOW-006 | 取り込みは minStock の欠けを許す | minStock の無い商品を含むファイルが検証を通る |
+
 ### 1.10 ユーティリティ (UT-UTL)
 
 | ID | テスト内容 | 期待結果 |
@@ -224,7 +235,7 @@ E2E の共通の作法:
 | UT-RPT-004 | buildExpiryReport ステータス色分け | transactions + products → expired/normalステータスを正しく付与 |
 | UT-RPT-005 | buildVarianceReport | 棚卸差異レポート生成（variance, summary含む） |
 | UT-RPT-006 | buildVarianceReport 空カウント → 空 | null入力 → countDate/status=null, items空配列, summary空オブジェクト |
-| UT-RPT-007 | buildStockSummaryReport ステータス判定 | 欠品(zero)/不足(low)/正常(normal)の3ステータスを正しく判定 |
+| UT-RPT-007 | buildStockSummaryReport ステータス判定 | 欠品(zero)/不足(low: 在庫 < 最低在庫数)/正常(normal)の3ステータスを正しく判定 |
 | UT-RPT-008 | buildStockSummaryReport 空配列 | 空products → 空配列 |
 | UT-RPT-009 | buildTransactionReport 商品IDフィルタ | productId指定 → 該当商品の取引のみ返す |
 | UT-RPT-010 | buildTransactionReport 取引種別フィルタ | transactionType指定 → 該当種別のみ返す |
@@ -645,3 +656,11 @@ E2E の共通の作法:
 | BUG-028 | 取り込みで、既存と合わせた在庫が上限を超えるなら全体を取り消す | R2-1。既存との合算・ファイル内の調整2件とも「インポートエラー: 在庫が上限…」で、4ストアとも変わらない |
 | BUG-029 | 上限の手前で2つのタブから同時に入庫しても、在庫は上限を超えない | R2-2。3つ目のタブで取引のストアを握って2つの保存の読み出しを揃え、1件だけ記録・もう1件は「在庫が上限」 |
 | BUG-027 | インポートで受け付けない長さの値は、画面の保存でも受け付けない | R1-2。単位21文字の商品・事業者名201文字は保存しない |
+
+### 4.3 在庫不足の判定と在庫不足アラート閾値 (LOW)
+
+| ID | テスト内容 | 確かめること |
+|----|-----------|------------|
+| LOW-001 | 在庫 = 最低在庫数は「正常」、少なければ「不足」、0 は「欠品」 | ダッシュボード（件数と一覧）・在庫一覧レポート・商品カード・商品詳細の4か所で同じ判定（T1） |
+| LOW-002 | 自前の最低在庫数を持たない商品は在庫不足アラート閾値で判定・表示する | 4か所の判定と、最低在庫の表示が閾値。自前の 0 はそのまま。DB は書き換えない。設定画面に説明があり、閾値を変えるとダッシュボードが追従する（T2） |
+| LOW-003 | 商品フォームの最低在庫数 | 新規・自前の値なしの編集は閾値を出し、触らずに保存しても書き込まない。変えたら自前の値（閾値と同じ値に戻しても自前のまま）。自前の 0 は 0 のまま。空欄はそのときの閾値を自前の値として保存（期限アラート日数の欄と同じ）（T2） |

@@ -885,7 +885,7 @@ describe('レポート', () => {
             { productId: 'P1', transactionType: 'use', quantity: -5 },
             { productId: 'P1', transactionType: 'receive', quantity: 5 },
             { productId: 'P1', transactionType: 'use', quantity: -5 },  // P1: net -5 → <=0 → zero
-            { productId: 'P2', transactionType: 'receive', quantity: 5 },    // P2: 5 <= 10 → low
+            { productId: 'P2', transactionType: 'receive', quantity: 5 },    // P2: 5 < 10 → low
             { productId: 'P3', transactionType: 'receive', quantity: 20 }    // P3: 20 > 3 → normal
         ];
         const result = TanaCalc.buildStockSummaryReport(products, transactions);
@@ -1503,6 +1503,91 @@ describe('13. インポートの全件検証（V3）', () => {
 
     test('UT-IMP-113: サンプルデータは検証を通る', () => {
         const r = TanaCalc.validateImportData(require('./sample_data.json'));
+        expect(r.errors).toEqual([]);
+        expect(r.valid).toBe(true);
+    });
+});
+
+// ============================================================
+// 在庫不足の判定と、最低在庫数の既定（UT-LOW-001〜006）
+// ============================================================
+
+describe('在庫不足の判定（現在庫 < 最低在庫）と最低在庫数の既定', () => {
+    test('UT-LOW-001: getStockStatus 0以下は欠品、最低在庫より少なければ不足、等しければ正常', () => {
+        expect(TanaCalc.getStockStatus(0, 5)).toBe('out');
+        expect(TanaCalc.getStockStatus(-3, 5)).toBe('out');
+        expect(TanaCalc.getStockStatus(0, 0)).toBe('out');
+        expect(TanaCalc.getStockStatus(4, 5)).toBe('low');
+        expect(TanaCalc.getStockStatus(5, 5)).toBe('normal');   // 境界は正常
+        expect(TanaCalc.getStockStatus(6, 5)).toBe('normal');
+        expect(TanaCalc.getStockStatus(1, 0)).toBe('normal');
+    });
+
+    test('UT-LOW-002: isBelowMinStock は < で判定する（等しいときは false）', () => {
+        expect(TanaCalc.isBelowMinStock(4, 5)).toBe(true);
+        expect(TanaCalc.isBelowMinStock(5, 5)).toBe(false);
+        expect(TanaCalc.isBelowMinStock(0, 0)).toBe(false);
+        expect(TanaCalc.isBelowMinStock(0, 1)).toBe(true);
+    });
+
+    test('UT-LOW-003: resolveMinStock 自前の値（0 を含む）→ 未設定なら閾値 → 閾値も壊れていれば 0', () => {
+        expect(TanaCalc.resolveMinStock({ minStock: 0 }, 7)).toBe(0);
+        expect(TanaCalc.resolveMinStock({ minStock: 3 }, 7)).toBe(3);
+        expect(TanaCalc.resolveMinStock({ minStock: '4' }, 7)).toBe(4);
+        expect(TanaCalc.resolveMinStock({}, 7)).toBe(7);
+        expect(TanaCalc.resolveMinStock({ minStock: null }, 7)).toBe(7);
+        expect(TanaCalc.resolveMinStock({ minStock: '' }, 7)).toBe(7);
+        expect(TanaCalc.resolveMinStock({}, undefined)).toBe(0);
+        expect(TanaCalc.resolveMinStock({}, 'x')).toBe(0);
+        expect(TanaCalc.resolveMinStock({}, -1)).toBe(0);
+        expect(TanaCalc.resolveMinStock({}, TanaCalc.MAX_QUANTITY + 1)).toBe(0);
+        expect(TanaCalc.resolveMinStock(null, 2)).toBe(2);
+        // 壊れた自前の値は、これまでどおり 0 として扱う（閾値に置き換えない）
+        expect(TanaCalc.resolveMinStock({ minStock: '<b>' }, 7)).toBe(0);
+        expect(TanaCalc.resolveMinStock({ minStock: -1 }, 7)).toBe(0);
+        expect(TanaCalc.resolveMinStock({ minStock: true }, 7)).toBe(0);
+    });
+
+    test('UT-LOW-004: getLowStockAlerts は境界（在庫 = 最低在庫）を出さず、閾値を自前の値の無い商品に使う', () => {
+        const products = [
+            { id: 'EQ', minStock: 5 },
+            { id: 'LT', minStock: 5 },
+            { id: 'DEF' },                 // 閾値 4 → 在庫 3 は不足
+            { id: 'DEF_EQ' },              // 閾値 4 → 在庫 4 は正常
+            { id: 'OWN0', minStock: 0 }    // 自前の 0 → 閾値に関係なく出さない
+        ];
+        const stockMap = { EQ: 5, LT: 4, DEF: 3, DEF_EQ: 4, OWN0: 0 };
+        expect(TanaCalc.getLowStockAlerts(products, stockMap, 4).map(p => p.id)).toEqual(['LT', 'DEF']);
+        // 閾値を渡さなければ、自前の値の無い商品は 0（これまでどおり）
+        expect(TanaCalc.getLowStockAlerts(products, stockMap).map(p => p.id)).toEqual(['LT']);
+    });
+
+    test('UT-LOW-005: buildStockSummaryReport は境界を正常にし、最低在庫に閾値を出す', () => {
+        const products = [
+            { id: 'EQ', name: 'A', minStock: 5 },
+            { id: 'DEF', name: 'B' },
+            { id: 'ZERO', name: 'C', minStock: 0 }
+        ];
+        const transactions = [
+            { productId: 'EQ', transactionType: 'receive', quantity: 5 },
+            { productId: 'DEF', transactionType: 'receive', quantity: 2 }
+        ];
+        const r = TanaCalc.buildStockSummaryReport(products, transactions, 3);
+        expect(r.map(x => [x.productId, x.minStock, x.status])).toEqual([
+            ['EQ', 5, 'normal'],
+            ['DEF', 3, 'low'],
+            ['ZERO', 0, 'zero']
+        ]);
+    });
+
+    test('UT-LOW-006: 取り込みは minStock の欠けを許す', () => {
+        const data = require('./sample_data.json');
+        const products = data.products.map((p, i) => {
+            if (i !== 0) return p;
+            const { minStock, ...rest } = p;
+            return rest;
+        });
+        const r = TanaCalc.validateImportData({ ...data, products });
         expect(r.errors).toEqual([]);
         expect(r.valid).toBe(true);
     });

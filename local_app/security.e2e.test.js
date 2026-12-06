@@ -1267,6 +1267,179 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect(texts.filter(t => /在庫が上限/.test(t))).toHaveLength(1);
     });
 
+    // =========================================================================
+    // LOW: 在庫不足の判定（現在庫 < 最低在庫）と、在庫不足アラート閾値（最低在庫数の既定）
+    // =========================================================================
+
+    /** 在庫不足の表示を4か所（ダッシュボード・在庫一覧・商品カード・詳細）から読む */
+    async function readLowStockViews(ids) {
+        const out = {};
+        await clickTab('dashboard');
+        await page.waitForFunction(() => document.getElementById('dashboard-low-stock').textContent.trim() !== '', { polling: 100 });
+        out.dashboard = await page.$$eval('#dashboard-low-stock .alert-item', els => els.map(e => ({ id: e.dataset.productId, text: e.textContent })));
+        out.dashboardCount = await page.$eval('#dashboard-low-stock-count', el => el.textContent);
+
+        await clickTab('reports');
+        await clickSubTab('reports', 'report-stock');
+        await page.waitForFunction(ids => ids.every(id => !!document.querySelector(`#stock-report-table tr[data-product-id="${id}"]`)), { polling: 100 }, ids);
+        out.report = await page.$$eval('#stock-report-table tbody tr', rows => Object.fromEntries(rows.map(r => {
+            const tds = r.querySelectorAll('td');
+            return [r.dataset.productId, { minStock: tds[4].textContent, status: tds[5].textContent }];
+        })));
+
+        await clickTab('products');
+        await page.waitForFunction(ids => ids.every(id => !!document.querySelector(`.product-card[data-id="${id}"]`)), { polling: 100 }, ids);
+        out.card = await page.$$eval('.product-card', cards => Object.fromEntries(cards.map(c => [c.dataset.id, c.querySelector('.stock-badge').className])));
+
+        out.detail = {};
+        for (const id of ids) {
+            const name = await page.evaluate(i => {
+                const card = document.querySelector(`.product-card[data-id="${i}"]`);
+                card.click();
+                return card.querySelector('.product-card-name').textContent;
+            }, id);
+            await page.waitForFunction(n => !document.getElementById('product-detail-overlay').hidden
+                && (document.querySelector('#product-detail-info h2') || {}).textContent === n, { polling: 50 }, name);
+            out.detail[id] = await page.evaluate(() => ({
+                stockClass: document.getElementById('product-detail-stock').className,
+                minStock: [...document.querySelectorAll('#product-detail-info .detail-table tr')]
+                    .find(tr => tr.querySelector('th').textContent === '最低在庫数').querySelector('td').textContent
+            }));
+            await click('#close-product-detail');
+            await page.waitForFunction(() => document.getElementById('product-detail-overlay').hidden, { polling: 50 });
+        }
+        return out;
+    }
+
+    test('LOW-001: 在庫 = 最低在庫数 は「正常」、少なければ「不足」、0 は「欠品」（4か所で同じ判定。T1）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [
+            P({ id: 'eq', productCode: 'L-1', name: '境界', minStock: 5 }),
+            P({ id: 'lt', productCode: 'L-2', name: '不足', minStock: 5 }),
+            P({ id: 'out', productCode: 'L-3', name: '欠品', minStock: 5 })
+        ]);
+        await dbPut('stock_transactions', [
+            T({ id: 'te', productId: 'eq', quantity: 5 }),
+            T({ id: 'tl', productId: 'lt', quantity: 4 })
+        ]);
+        await reload();
+        const v = await readLowStockViews(['eq', 'lt', 'out']);
+        expect(v.dashboard.map(d => d.id).sort()).toEqual(['lt', 'out']);
+        expect(v.dashboardCount).toBe('2');
+        expect(v.report.eq.status).toBe('正常');
+        expect(v.report.lt.status).toBe('不足');
+        expect(v.report.out.status).toBe('欠品');
+        expect(v.card.eq).toMatch(/stock-ok/);
+        expect(v.card.lt).toMatch(/stock-low/);
+        expect(v.card.out).toMatch(/stock-out/);
+        expect(v.detail.eq.stockClass).toMatch(/stock-ok/);
+        expect(v.detail.lt.stockClass).toMatch(/stock-low/);
+        expect(v.detail.out.stockClass).toMatch(/stock-out/);
+    });
+
+    test('LOW-002: 自前の最低在庫数を持たない商品は在庫不足アラート閾値で判定・表示し、自前の 0 はそのまま（T2）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('app_settings', [{ id: 'inventory_settings', value: { lowStockThreshold: 4, expiryWarningDays: 30 } }]);
+        await dbPut('products', [
+            P({ id: 'def', productCode: 'D-1', name: '既定で不足', minStock: undefined }),
+            P({ id: 'defeq', productCode: 'D-2', name: '既定で境界', minStock: undefined }),
+            P({ id: 'own0', productCode: 'D-3', name: '自前の0', minStock: 0 })
+        ]);
+        await dbPut('stock_transactions', [
+            T({ id: 'td', productId: 'def', quantity: 3 }),
+            T({ id: 'tq', productId: 'defeq', quantity: 4 }),
+            T({ id: 't0', productId: 'own0', quantity: 1 })
+        ]);
+        await reload();
+        const v = await readLowStockViews(['def', 'defeq', 'own0']);
+        expect(v.dashboard.map(d => d.id)).toEqual(['def']);
+        expect(v.dashboard[0].text).toMatch(/最低: 4/);
+        expect(v.report.def).toEqual({ minStock: '4', status: '不足' });
+        expect(v.report.defeq).toEqual({ minStock: '4', status: '正常' });
+        expect(v.report.own0).toEqual({ minStock: '0', status: '正常' });
+        expect(v.card.def).toMatch(/stock-low/);
+        expect(v.card.defeq).toMatch(/stock-ok/);
+        expect(v.detail.def).toEqual({ stockClass: expect.stringMatching(/stock-low/), minStock: '4' });
+        expect(v.detail.own0.minStock).toBe('0');
+        // DB は書き換えない
+        const saved = Object.fromEntries((await dbAll('products')).map(p => [p.id, p.minStock]));
+        expect(saved).toEqual({ def: undefined, defeq: undefined, own0: 0 });
+
+        // 設定画面で閾値を変えると、すぐに判定が追従する
+        await clickTab('settings');
+        expect(await page.$eval('#setting-low-stock-threshold', el => el.closest('.form-group').textContent)).toMatch(/最低在庫数を入れていない商品に使います/);
+        await page.$eval('#setting-low-stock-threshold', el => { el.value = '2'; });
+        await resetToast();
+        await click('#save-inventory-settings-btn');
+        await waitToast(/在庫設定を保存しました/);
+        await clickTab('dashboard');
+        await page.waitForFunction(() => document.getElementById('dashboard-low-stock-count').textContent === '0', { polling: 100 });
+    });
+
+    test('LOW-003: 商品フォームの最低在庫数は、自前の値が無ければ閾値を出し、触らずに保存しても書き込まない（T2）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('app_settings', [{ id: 'inventory_settings', value: { lowStockThreshold: 4, expiryWarningDays: 30 } }]);
+        await dbPut('products', [
+            P({ id: 'n1', productCode: 'N-1', name: '自前なし', minStock: undefined }),
+            P({ id: 'n0', productCode: 'N-0', name: '自前の0', minStock: 0 })
+        ]);
+        await reload();
+        await clickTab('products');
+
+        const openEdit = async (id, name) => {
+            await page.waitForFunction(i => !!document.querySelector(`.product-card[data-id="${i}"]`), { polling: 100 }, id);
+            await page.evaluate(i => document.querySelector(`.product-card[data-id="${i}"]`).click(), id);
+            await page.waitForFunction(() => !document.getElementById('product-detail-overlay').hidden, { polling: 50 });
+            await click('#product-detail-edit-btn');
+            await page.waitForFunction(n => !document.getElementById('product-form-overlay').hidden && document.getElementById('product-name').value === n, { polling: 50 }, name);
+        };
+        const save = async (pattern) => {
+            await resetToast();
+            await click('#save-product-btn');
+            await waitToast(pattern);
+            await page.waitForFunction(() => document.getElementById('product-form-overlay').hidden, { polling: 50 });
+        };
+        const minStockOf = async (id) => (await dbAll('products')).find(p => p.id === id).minStock;
+
+        // 新規: 欄に閾値が出て、触らずに保存したら書き込まない
+        await click('#add-product-btn');
+        await page.waitForFunction(() => !document.getElementById('product-form-overlay').hidden && document.getElementById('product-code').value !== '', { polling: 50 });
+        expect(await page.$eval('#product-min-stock', el => el.value)).toBe('4');
+        await page.$eval('#product-name', el => { el.value = '新規・既定'; });
+        await save(/登録しました/);
+        const created = (await dbAll('products')).find(p => p.name === '新規・既定');
+        expect(created.minStock).toBeUndefined();
+
+        // 編集（自前の値なし）: 閾値が出て、触らなければ書き込まない
+        await openEdit('n1', '自前なし');
+        expect(await page.$eval('#product-min-stock', el => el.value)).toBe('4');
+        await save(/更新しました/);
+        expect(await minStockOf('n1')).toBeUndefined();
+
+        // 値を変えたら自前の値として保存する（閾値と同じ値に戻しても自前の値のまま）
+        await openEdit('n1', '自前なし');
+        await page.$eval('#product-min-stock', el => { el.value = '2'; });
+        await save(/更新しました/);
+        expect(await minStockOf('n1')).toBe(2);
+        await openEdit('n1', '自前なし');
+        expect(await page.$eval('#product-min-stock', el => el.value)).toBe('2');
+        await page.$eval('#product-min-stock', el => { el.value = '4'; });
+        await save(/更新しました/);
+        expect(await minStockOf('n1')).toBe(4);
+
+        // 自前の 0 は 0 のまま
+        await openEdit('n0', '自前の0');
+        expect(await page.$eval('#product-min-stock', el => el.value)).toBe('0');
+        await save(/更新しました/);
+        expect(await minStockOf('n0')).toBe(0);
+
+        // 欄を空にして保存したら、期限アラート日数の欄と同じく、そのときの既定（閾値）を自前の値として保存する
+        await openEdit('n0', '自前の0');
+        await page.$eval('#product-min-stock', el => { el.value = ''; });
+        await save(/更新しました/);
+        expect(await minStockOf('n0')).toBe(4);
+    });
+
     test('BUG-019: 商品の検索を素早く打ち替えても、最後の条件の一覧になる（⑦）', async () => {
         await openFreshPage();
         await clickTab('products');

@@ -40,6 +40,8 @@ let scanSoundEnabled = true;
 let defaultTransactionType = 'receive';
 /** 在庫設定の期限アラート日数（商品に日数が無いときに使う） */
 let defaultExpiryAlertDays = 30;
+/** 在庫設定の在庫不足アラート閾値（商品に最低在庫数が無いときの最低在庫数） */
+let lowStockThreshold = 0;
 /** 商品詳細で開いている商品の id */
 let detailProductId = null;
 /** 連打で同じ保存を2回走らせないための印 */
@@ -549,20 +551,16 @@ async function loadProducts() {
  * @param {number} stock
  * @param {string} photoKey - fillPhotos で写真を引く鍵
  */
+/** 在庫の状態（TanaCalc.getStockStatus）→ 在庫の表示のクラス */
+const STOCK_STATUS_CLASS = { out: 'stock-out', low: 'stock-low', normal: 'stock-ok' };
+
 function renderProductCard(product, stock, photoKey) {
     const TanaCalc = window.TanaCalc;
     const name = esc(product.name || '');
     const code = esc(product.productCode || '');
     const unit = esc(product.unit || '');
-    const minStock = num(product.minStock);
     const stockValue = num(stock);
-
-    let stockClass = 'stock-ok';
-    if (stockValue <= 0) {
-        stockClass = 'stock-out';
-    } else if (stockValue <= minStock) {
-        stockClass = 'stock-low';
-    }
+    const stockClass = STOCK_STATUS_CLASS[TanaCalc.getStockStatus(stockValue, TanaCalc.resolveMinStock(product, lowStockThreshold))];
 
     const categoryLabel = esc(TanaCalc.getCategoryLabel(product.category));
 
@@ -614,7 +612,9 @@ function openProductForm(productId) {
             setVal('product-jan-code', product.janCode);
             setVal('product-category', product.category);
             setVal('product-unit', product.unit);
-            setVal('product-min-stock', product.minStock);
+            const resolvedMin = window.TanaCalc.resolveMinStock(product, lowStockThreshold);
+            setVal('product-min-stock', resolvedMin);
+            formMinStock = { shown: String(resolvedMin), own: !isBlankValue(product.minStock) };
             setVal('product-notes', product.notes);
             setVal('product-supplier', product.supplier);
             setVal('product-default-price', product.defaultPrice);
@@ -642,6 +642,8 @@ function openProductForm(productId) {
         titleEl.textContent = '商品登録';
         setVal('product-expiry-alert-days', defaultExpiryAlertDays);
         formExpiryDays = { shown: String(defaultExpiryAlertDays), own: false };
+        setVal('product-min-stock', lowStockThreshold);
+        formMinStock = { shown: String(lowStockThreshold), own: false };
         if (codeField) {
             codeField.value = '';
             codeField.readOnly = false;
@@ -685,7 +687,8 @@ function readProductForm() {
         const el = document.getElementById(id);
         return el ? el.value.trim() : '';
     };
-    const minStock = readIntField('product-min-stock', '最低在庫数', 0, TanaCalc.MAX_QUANTITY);
+    // 空欄は期限アラート日数と同じく、そのときの既定（在庫不足アラート閾値）として読む
+    const minStock = readIntField('product-min-stock', '最低在庫数', lowStockThreshold, TanaCalc.MAX_QUANTITY);
     const defaultPrice = readIntField('product-default-price', '販売価格', 0, TanaCalc.MAX_AMOUNT);
     const costPrice = readIntField('product-cost-price', '仕入価格', 0, TanaCalc.MAX_AMOUNT);
     const alertDays = readIntField('product-expiry-alert-days', '期限アラート日数', defaultExpiryAlertDays, TanaCalc.MAX_EXPIRY_ALERT_DAYS);
@@ -694,6 +697,9 @@ function readProductForm() {
     // 自前の日数を持たない商品で、欄が開いたときの値（＝既定）のままなら書き込まない（既定の変更に追従させる）
     const daysEl = document.getElementById('product-expiry-alert-days');
     const daysUntouched = !formExpiryDays.own && daysEl && daysEl.value.trim() === formExpiryDays.shown;
+    // 最低在庫数も同じ。自前の値を持たず、欄が開いたときの値（＝閾値）のままなら書き込まない
+    const minEl = document.getElementById('product-min-stock');
+    const minUntouched = !formMinStock.own && minEl && minEl.value.trim() === formMinStock.shown;
 
     const trackExpiryEl = document.getElementById('product-track-expiry');
     return {
@@ -704,7 +710,7 @@ function readProductForm() {
             janCode: getValue('product-jan-code'),
             category: getValue('product-category'),
             unit: getValue('product-unit') || '個',
-            minStock: minStock.value,
+            minStock: minUntouched ? undefined : minStock.value,
             notes: getValue('product-notes'),
             supplier: getValue('product-supplier'),
             defaultPrice: defaultPrice.value,
@@ -810,13 +816,8 @@ async function showProductDetail(productId) {
         ? '<img alt="' + esc(product.name) + '" class="product-detail-photo" data-photo-key="detail" />'
         : '<div class="product-detail-photo product-thumb-placeholder"></div>';
 
-    const minStock = num(product.minStock);
-    let stockClass = 'stock-ok';
-    if (stock <= 0) {
-        stockClass = 'stock-out';
-    } else if (stock <= minStock) {
-        stockClass = 'stock-low';
-    }
+    const minStock = TanaCalc.resolveMinStock(product, lowStockThreshold);
+    const stockClass = STOCK_STATUS_CLASS[TanaCalc.getStockStatus(stock, minStock)];
 
     const categoryLabel = TanaCalc.getCategoryLabel(product.category);
     const yen = (v) => (num(v) ? num(v).toLocaleString() + ' 円' : '-');
@@ -888,6 +889,13 @@ async function deleteProduct(productId) {
 let currentPhotoData = '';
 /** 商品フォームを開いたときの期限アラート日数（自前の値を持たない商品は、触れなければ書き込まない） */
 let formExpiryDays = { shown: '', own: false };
+/** 商品フォームを開いたときの最低在庫数（自前の値を持たない商品は、触れなければ書き込まない） */
+let formMinStock = { shown: '', own: false };
+
+/** 未設定（undefined・null・空文字）か */
+function isBlankValue(v) {
+    return v === undefined || v === null || v === '';
+}
 
 function setPhotoPreview(photo) {
     const preview = document.getElementById('photo-preview');
@@ -1933,8 +1941,8 @@ async function loadDashboard() {
     if (totalProductsEl) totalProductsEl.textContent = activeProducts.length;
     if (totalStockEl) totalStockEl.textContent = totalStock;
 
-    renderLowStockAlerts(TanaCalc.getLowStockAlerts(activeProducts, stockMap)
-        .map(p => ({ ...p, currentStock: stockMap[p.id] || 0 })));
+    renderLowStockAlerts(TanaCalc.getLowStockAlerts(activeProducts, stockMap, lowStockThreshold)
+        .map(p => ({ ...p, currentStock: stockMap[p.id] || 0, minStock: TanaCalc.resolveMinStock(p, lowStockThreshold) })));
 
     // --- Expiry Alerts ---（先に期限の来るロットから使った後の残り。使い切ったロットは出さない）
     const lotMap = TanaCalc.buildLotBalanceMap(transactions.filter(tx => activeMap.has(tx.productId)));
@@ -2073,7 +2081,7 @@ async function loadStockReport() {
     const category = categoryEl ? categoryEl.value : '';
     const filteredProducts = TanaCalc.filterByCategory(activeProducts, category);
 
-    const reportData = TanaCalc.buildStockSummaryReport(filteredProducts, transactions);
+    const reportData = TanaCalc.buildStockSummaryReport(filteredProducts, transactions, lowStockThreshold);
 
     const sortEl = document.getElementById('stock-report-sort');
     const sortValue = sortEl ? sortEl.value : 'name';
@@ -2292,6 +2300,7 @@ function applyInventorySettings(raw) {
     scanSoundEnabled = inv.scanSoundEnabled;
     defaultTransactionType = inv.defaultTransactionType;
     defaultExpiryAlertDays = inv.expiryWarningDays;
+    lowStockThreshold = inv.lowStockThreshold;
     return inv;
 }
 

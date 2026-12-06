@@ -366,7 +366,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | product-cost-price | 仕入価格 | number | - | min=0、step=1。整数 0〜999999999（空は 0） |
 | product-track-expiry | 使用期限を管理する | checkbox | - | チェック時に期限アラート日数フィールドを表示 |
 | product-expiry-alert-days | 期限アラート日数 | number | - | HTML の属性は min=0・max=3650。新規時の初期値は在庫設定の期限アラート日数。空で保存すると在庫設定の日数。自前の日数を持たない商品（新規を含む）は、欄が開いたときの値のまま保存すると日数を書き込まず、在庫設定の日数に従い続ける。`product-track-expiry` チェック時のみ表示 |
-| product-min-stock | 最低在庫数 | number | - | min=0、step=1、デフォルト: 0。整数 0〜999999 |
+| product-min-stock | 最低在庫数 | number | - | min=0、step=1。整数 0〜999999。新規は在庫不足アラート閾値を初期値にする。空欄は閾値として読む |
 | product-supplier | 仕入先 | text | - | - |
 | product-notes | 備考 | textarea | - | rows=3 |
 
@@ -387,7 +387,8 @@ script.js 内のUI操作時に行われる追加バリデーション:
 
 **保存・読み込み:**
 - `saveProduct()` は `readProductForm()` で全フィールドを読み、数値欄は `readIntField` で整数に直してから `validateProduct` に渡す
-- 編集時の `openProductForm(productId)` は商品を読み、0 も値として各欄に入れる（`|| ''` で 0 を空にしない）。期限アラート日数は `resolveExpiryAlertDays(product, 在庫設定の日数)` を入れるので、保存済みの 0 は 0 のまま、未設定なら在庫設定の日数になる。`trackExpiry` の状態に応じて `expiry-alert-days-group` の表示を制御する
+- 編集時の `openProductForm(productId)` は商品を読み、0 も値として各欄に入れる（`|| ''` で 0 を空にしない）。期限アラート日数は `resolveExpiryAlertDays(product, 在庫設定の日数)` を入れるので、保存済みの 0 は 0 のまま、未設定なら在庫設定の日数になる。最低在庫数も同じく `resolveMinStock(product, lowStockThreshold)` を入れる。
+- 期限アラート日数と最低在庫数は、開いたときの値と「自前の値か」を `formExpiryDays`・`formMinStock` に覚える。自前の値を持たない商品（新規を含む）で欄が開いたときのままなら、保存で書き込まない（`undefined`）。既定（在庫設定）を後で変えると追従する。値を変えたら自前の値として保存する。欄を空にして保存したときは、そのときの既定の値を自前の値として保存する（両方の欄で同じ）`trackExpiry` の状態に応じて `expiry-alert-days-group` の表示を制御する
 - 読み込みが終わる前に別の商品を開き直したときは、古い結果をフォームに入れない
 
 **ボタン:**
@@ -428,8 +429,8 @@ script.js 内のUI操作時に行われる追加バリデーション:
 
 | 条件 | クラス | 表示色 |
 |------|--------|--------|
-| 在庫 > 最低在庫数 | stock-ok | 正常色（`var(--success)` / `#10b981`） |
-| 0 < 在庫 <= 最低在庫数 | stock-low | 警告色（`var(--warning)` / `#f59e0b`） |
+| 在庫 >= 最低在庫数（かつ 在庫 > 0） | stock-ok | 正常色（`var(--success)` / `#10b981`） |
+| 0 < 在庫 < 最低在庫数 | stock-low | 警告色（`var(--warning)` / `#f59e0b`） |
 | 在庫 <= 0 | stock-out | 危険色（`var(--danger)` / `#dc2626`） |
 
 **ボタン:**
@@ -705,8 +706,9 @@ script.js 内のUI操作時に行われる追加バリデーション:
 - 「在庫管理設定を保存」ボタンで一括保存
 - `saveInventorySettings()` は `scan-sound-enabled`、`default-transaction-type` を含む全フィールドを `inventory_settings` に保存し、モジュールレベル変数（`scanSoundEnabled`、`defaultTransactionType`）も同時に更新する
 - 保存前に `normalizeInventorySettings` で正規化する
-- アプリ起動時に `initAppSettings()` が呼ばれ、`applyInventorySettings()` が `inventory_settings` を `normalizeInventorySettings` で正規化して、`scanSoundEnabled`・`defaultTransactionType`・`defaultExpiryAlertDays` をモジュールレベル変数に読み込む。設定未保存・壊れた値の場合はデフォルト値（`lowStockThreshold: 0`、`expiryWarningDays: 30`、`scanSoundEnabled: true`、`defaultTransactionType: 'receive'`）を使用する
+- アプリ起動時に `initAppSettings()` が呼ばれ、`applyInventorySettings()` が `inventory_settings` を `normalizeInventorySettings` で正規化して、`scanSoundEnabled`・`defaultTransactionType`・`defaultExpiryAlertDays`・`lowStockThreshold` をモジュールレベル変数に読み込む。設定未保存・壊れた値の場合はデフォルト値（`lowStockThreshold: 0`、`expiryWarningDays: 30`、`scanSoundEnabled: true`、`defaultTransactionType: 'receive'`）を使用する
 - `defaultExpiryAlertDays` は、ダッシュボードの期限アラート・使用期限レポート・新規商品の初期値・商品編集で日数が未設定のときに使う
+- `lowStockThreshold` は、最低在庫数を持たない商品の最低在庫数として、ダッシュボードの在庫不足アラート・商品カード・商品詳細・在庫一覧レポート・新規商品の初期値・商品編集で使う（`resolveMinStock`）。設定画面の閾値の欄の下に「最低在庫数を入れていない商品に使います。」と出す（`setting-low-stock-threshold-hint`）
 - 設定タブ表示時にも `inventory_settings` から各フォームフィールドの値を復元する。事業者情報など保存が無い項目は空欄・既定値に戻す（全データ削除の後に前の値を残さない）
 - インポート・サンプル読み込み・全データ削除の後にも `initAppSettings()`（全削除では `applyInventorySettings(null)`）で変数を読み直す
 

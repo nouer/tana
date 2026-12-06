@@ -119,6 +119,36 @@ function resolveExpiryAlertDays(product, defaultDays) {
     return DEFAULT_EXPIRY_ALERT_DAYS;
 }
 
+/**
+ * 商品の最低在庫数を決める。商品の値（0 も有効）→ 在庫設定の在庫不足アラート閾値 → 0
+ * 自前の値が壊れているとき（数でない・範囲外）は、これまでどおり 0 として扱う
+ * @param {object} product
+ * @param {*} threshold - 在庫設定の lowStockThreshold（自前の最低在庫数を持たない商品に使う）
+ * @returns {number}
+ */
+function resolveMinStock(product, threshold) {
+    var own = product ? product.minStock : undefined;
+    if (!isBlank(own)) return isIntInRange(own, 0, MAX_QUANTITY) ? Number(own) : 0;
+    if (!isBlank(threshold) && isIntInRange(threshold, 0, MAX_QUANTITY)) return Number(threshold);
+    return 0;
+}
+
+/** 在庫が最低在庫数より少ないか（等しいときは足りている） */
+function isBelowMinStock(stock, minStock) {
+    return Number(stock) < Number(minStock);
+}
+
+/**
+ * 在庫の状態。0 以下は欠品、最低在庫数より少なければ不足、それ以外は正常
+ * @param {number} stock
+ * @param {number} minStock - resolveMinStock で決めた値
+ * @returns {'out'|'low'|'normal'}
+ */
+function getStockStatus(stock, minStock) {
+    if (Number(stock) <= 0) return 'out';
+    return isBelowMinStock(stock, minStock) ? 'low' : 'normal';
+}
+
 function isAlertDays(v) {
     if (v === null || v === undefined || v === '' || typeof v === 'boolean') return false;
     var n = Number(v);
@@ -485,19 +515,19 @@ function buildAdjustmentTransactions(countItems, countDate) {
 // ============================================================
 
 /**
- * Returns products where calculateCurrentStock < product.minStock.
+ * 在庫が最低在庫数より少ない商品（在庫 0 以下の欠品も含む）。境界（在庫 = 最低在庫数）は出さない
  * @param {Array} products
  * @param {object} stockMap - { productId: currentStock }
+ * @param {*} [threshold] - 在庫設定の lowStockThreshold（resolveMinStock を見る）
  * @returns {Array}
  */
-function getLowStockAlerts(products, stockMap) {
+function getLowStockAlerts(products, stockMap, threshold) {
     if (!Array.isArray(products) || !stockMap) {
         return [];
     }
     return products.filter(function (product) {
         var currentStock = stockMap[product.id] !== undefined ? stockMap[product.id] : 0;
-        var minStock = Number(product.minStock) || 0;
-        return currentStock < minStock;
+        return isBelowMinStock(currentStock, resolveMinStock(product, threshold));
     });
 }
 
@@ -1394,14 +1424,16 @@ function filterByCategory(products, category) {
  * Build stock summary report.
  * @param {Array} products
  * @param {Array} transactions
- * @returns {Array}
+ * @param {*} [threshold] - 在庫設定の lowStockThreshold（resolveMinStock を見る）
+ * @returns {Array} status は zero（欠品）・low（不足）・normal（正常）
  */
-function buildStockSummaryReport(products, transactions) {
+function buildStockSummaryReport(products, transactions, threshold) {
     if (!Array.isArray(products)) return [];
     var stockMap = buildStockMap(transactions);
     return products.map(function (p) {
         var currentStock = stockMap[p.id] !== undefined ? stockMap[p.id] : 0;
-        var minStock = Number(p.minStock) || 0;
+        var minStock = resolveMinStock(p, threshold);
+        var status = getStockStatus(currentStock, minStock);
         return {
             productId: p.id,
             productName: p.name,
@@ -1410,8 +1442,7 @@ function buildStockSummaryReport(products, transactions) {
             currentStock: currentStock,
             minStock: minStock,
             unit: p.unit || '',
-            status: currentStock <= 0 ? 'zero'
-                : currentStock <= minStock ? 'low' : 'normal'
+            status: status === 'out' ? 'zero' : status
         };
     });
 }
@@ -1568,6 +1599,9 @@ var TanaCalcExports = {
     formatLocalDate: formatLocalDate,
     daysUntilExpiry: daysUntilExpiry,
     resolveExpiryAlertDays: resolveExpiryAlertDays,
+    resolveMinStock: resolveMinStock,
+    isBelowMinStock: isBelowMinStock,
+    getStockStatus: getStockStatus,
     getExpiryStatus: getExpiryStatus,
     getExpiringItems: getExpiringItems,
     sortByExpiry: sortByExpiry,
