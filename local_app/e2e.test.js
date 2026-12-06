@@ -1795,33 +1795,35 @@ describeE2E('Tana E2E Tests', () => {
             const minStockValues = await page.$$eval('#stock-report-table .report-table tbody tr', rows =>
                 rows.map(r => r.cells[4] ? r.cells[4].textContent.trim() : '')
             );
-            if (minStockValues.length > 0) {
-                minStockValues.forEach(v => {
-                    expect(v).toMatch(/^\d+$/);
-                });
-            }
+            expect(minStockValues.length).toBeGreaterThan(0);
+            minStockValues.forEach(v => {
+                expect(v).toMatch(/^\d+$/);
+            });
         });
 
         test('E2E-RPT-006: 在庫一覧のカテゴリが日本語で表示される', async () => {
+            // 前のテストの画面に頼らず、自分で在庫一覧を開く
+            await switchToTab('reports');
+            await switchToSubTab('reports', 'report-stock');
             const categories = await page.$$eval('#stock-report-table .report-table tbody tr', rows =>
                 rows.map(r => r.cells[2] ? r.cells[2].textContent.trim() : '')
             );
-            if (categories.length > 0) {
-                categories.forEach(cat => {
-                    expect(['消耗品', '物販']).toContain(cat);
-                });
-            }
+            expect(categories.length).toBeGreaterThan(0);
+            categories.forEach(cat => {
+                expect(['消耗品', '物販']).toContain(cat);
+            });
         });
 
         test('E2E-RPT-007: 在庫一覧のステータスバッジに色が付いている', async () => {
+            await switchToTab('reports');
+            await switchToSubTab('reports', 'report-stock');
             const badges = await page.$$eval('#stock-report-table .report-table tbody tr td:last-child span', spans =>
                 spans.map(s => s.className)
             );
-            if (badges.length > 0) {
-                badges.forEach(cls => {
-                    expect(cls).toMatch(/status-(zero|low|normal)/);
-                });
-            }
+            expect(badges.length).toBeGreaterThan(0);
+            badges.forEach(cls => {
+                expect(cls).toMatch(/status-(zero|low|normal)/);
+            });
         });
 
         test('E2E-RPT-008: 使用期限レポートにステータスバッジの色が付いている', async () => {

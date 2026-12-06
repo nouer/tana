@@ -950,7 +950,9 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
                     window.__gum.calls++;
                     try {
                         await new Promise(r => setTimeout(r, 800)); // 遅いカメラの起動を再現する（待ちではなく条件づくり）
-                        const s = await orig(c);
+                        // テストの偽のカメラには背面の指定（facingMode: exact）が無いので、条件を外して必ず起動させる
+                        // （起動に失敗するとトラックができず、「止めたか」を確かめられない）
+                        const s = await orig({ video: true, audio: false });
                         s.getTracks().forEach(t => window.__tracks.push(t));
                         return s;
                     } finally {
@@ -965,8 +967,9 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await click('#scan-close-btn');
         // カメラの起動（getUserMedia）が成功・失敗のどちらかで終わり、できたトラックがあれば止められるのを待つ
         await page.waitForFunction(() => window.__gum.calls > 0 && window.__gum.settled === window.__gum.calls
-            && window.__tracks.every(t => t.readyState === 'ended'), { polling: 100, timeout: 15000 });
+            && window.__tracks.length > 0 && window.__tracks.every(t => t.readyState === 'ended'), { polling: 100, timeout: 15000 });
         const states = await page.evaluate(() => window.__tracks.map(t => t.readyState));
+        expect(states.length).toBeGreaterThan(0);
         expect(states.filter(s => s === 'live')).toEqual([]);
     });
 
@@ -1567,6 +1570,8 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
 
     test('SCN-003: 商品の画面のスキャンで読めた JAN は詳細を開き、続けて同じ JAN を2秒以内に読んでも二重に開かない', async () => {
         await openScannerPage();
+        // 読み取りの間隔は実時間に頼らず、ページの時計（Date.now）を止めて進める
+        await page.evaluate(() => { window.__clock = Date.now(); Date.now = () => window.__clock; });
         await clickTab('products');
         await openScannerBy('#product-scan-fab');
         await page.evaluate(code => window.__scan.read(code), JAN_KNOWN);
@@ -1578,6 +1583,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         // すぐに開き直して同じ JAN を読む: 読み飛ばし、スキャナーは開いたまま（詳細も確認も出ない）
         await openScannerBy('#product-scan-fab');
         await resetToast();
+        await page.evaluate(() => { window.__clock += 1999; });
         await page.evaluate(code => window.__scan.read(code), JAN_KNOWN);
         await waitIdle();
         expect(await page.evaluate(() => ({
@@ -1589,7 +1595,8 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         }))).toEqual({ scanOpen: true, running: true, detailOpen: false, dialogOpen: false, toast: '' });
 
         // 2秒を過ぎれば、同じ JAN をもう一度読める（時計を進めて確かめる）
-        await page.evaluate(() => { const real = Date.now; Date.now = () => real() + 2500; });
+        // 最初の読み取りから 2000 ミリ秒を過ぎれば、同じ JAN をもう一度読める
+        await page.evaluate(() => { window.__clock += 1; });
         await page.evaluate(code => window.__scan.read(code), JAN_KNOWN);
         await page.waitForFunction(() => !document.getElementById('product-detail-overlay').hidden
             && document.getElementById('scan-overlay').hidden, { polling: 50 });
