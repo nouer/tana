@@ -344,22 +344,15 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.$eval('#receive-unit-cost', el => el.value = '');
             await page.type('#receive-unit-cost', '12');
 
-            // ロット番号と期限
-            const lotField = await page.$('#receive-lot-number');
-            if (lotField) {
-                await page.$eval('#receive-lot-number', el => el.value = '');
-                await page.type('#receive-lot-number', 'LOT-2026A');
-            }
-            const expiryField = await page.$('#receive-expiry-date');
-            if (expiryField) {
-                await page.$eval('#receive-expiry-date', el => el.value = '');
-                await page.$eval('#receive-expiry-date', (el) => {
-                    // type="date" へ page.type で打つと年の欄に桁が溢れて「71231-02-02」のような値になる。値を直接入れる
-                    el.value = '2027-12-31';
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                });
-            }
+            // ロット番号と期限（欄は上で出ている。無ければ $eval が投げて落ちる）
+            await page.$eval('#receive-lot-number', el => el.value = '');
+            await page.type('#receive-lot-number', 'LOT-2026A');
+            await page.$eval('#receive-expiry-date', (el) => {
+                // type="date" へ page.type で打つと年の欄に桁が溢れて「71231-02-02」のような値になる。値を直接入れる
+                el.value = '2027-12-31';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            });
 
             await page.click('#save-receive-btn');
             const toast = await waitForSuccessToast();
@@ -368,6 +361,10 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             const txCount = await getTransactionCount();
             expect(txCount).toBe(1);
+            // ロット・期限が入ったまま保存された
+            const saved = await page.evaluate(async () => (await dbGetAll('stock_transactions'))
+                .map(t => ({ quantity: t.quantity, lotNumber: t.lotNumber, expiryDate: t.expiryDate })));
+            expect(saved).toEqual([{ quantity: 200, lotNumber: 'LOT-2026A', expiryDate: '2027-12-31' }]);
         });
 
         test('WF-UC2-002: バーコードスキャンで物販を入荷する（数量20）', async () => {
@@ -651,12 +648,16 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await switchToTab('reports');
             await switchToSubTab('reports', 'report-expiry');
 
-            // ステータスバッジが存在すること
-            const badges = await page.$$eval(
-                '#subtab-report-expiry [class*="badge"], #subtab-report-expiry [class*="expiry-"]',
-                els => els.map(el => el.className)
-            );
-            expect(badges.length).toBeGreaterThanOrEqual(1);
+            // 期限切れ（LOT-OLD）と期限間近（LOT-NEAR）の2行があり、それぞれのバッジが合っていること
+            const rows = await page.$$eval('#expiry-report-table tbody tr', trs => trs.map(tr => {
+                const span = tr.querySelector('td:last-child span');
+                return { lot: tr.cells[1].textContent.trim(), cls: span ? span.className : '', label: span ? span.textContent.trim() : '' };
+            }));
+            expect(rows).toEqual(expect.arrayContaining([
+                { lot: 'LOT-OLD', cls: 'expiry-expired-badge', label: '期限切れ' },
+                { lot: 'LOT-NEAR', cls: 'expiry-warning-badge', label: '注意' }
+            ]));
+            expect(rows.length).toBe(2);
         });
 
         test('WF-UC4-004: 期限管理OFFの商品が期限レポートに出ない', async () => {
@@ -872,14 +873,13 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 const valid = opts.filter(o => o.value);
                 return valid.length > 0 ? valid[0].value : '';
             });
-            if (firstValue) {
-                await page.select('#variance-session-select', firstValue);
-                await waitIdle();
+            expect(firstValue).toBeTruthy();
+            await page.select('#variance-session-select', firstValue);
+            await waitIdle();
 
-                // テーブルに差異が表示されること
-                const tableHtml = await page.$eval('#subtab-report-variance', el => el.innerHTML);
-                expect(tableHtml).toContain('table');
-            }
+            // テーブルに差異が表示されること（行が1件以上）
+            const rows = await page.$$eval('#variance-report-table .report-table tbody tr', trs => trs.length);
+            expect(rows).toBeGreaterThan(0);
         });
     });
 
@@ -953,10 +953,10 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 '#subtab-report-stock table tbody tr td:nth-child(4)',
                 cells => cells.map(c => parseInt(c.textContent.replace(/[^0-9-]/g, '')) || 0)
             );
-            if (ascValues.length > 1) {
-                for (let i = 1; i < ascValues.length; i++) {
-                    expect(ascValues[i]).toBeGreaterThanOrEqual(ascValues[i - 1]);
-                }
+            // 並びを確かめるには2行以上が要る（行が無ければ確かめずに通る形にしない）
+            expect(ascValues.length).toBeGreaterThan(1);
+            for (let i = 1; i < ascValues.length; i++) {
+                expect(ascValues[i]).toBeGreaterThanOrEqual(ascValues[i - 1]);
             }
 
             // 在庫数降順
@@ -966,10 +966,9 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
                 '#subtab-report-stock table tbody tr td:nth-child(4)',
                 cells => cells.map(c => parseInt(c.textContent.replace(/[^0-9-]/g, '')) || 0)
             );
-            if (descValues.length > 1) {
-                for (let i = 1; i < descValues.length; i++) {
-                    expect(descValues[i]).toBeLessThanOrEqual(descValues[i - 1]);
-                }
+            expect(descValues.length).toBe(ascValues.length);
+            for (let i = 1; i < descValues.length; i++) {
+                expect(descValues[i]).toBeLessThanOrEqual(descValues[i - 1]);
             }
         });
 
