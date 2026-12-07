@@ -124,10 +124,19 @@ ul, ol {
 #scroll-top-btn:hover { opacity: 1; }
 
 /* --- 6. Header --- */
-.app-header {
+/* 題名・更新の案内・メインタブを1つの枠にまとめて上に止める。中のものは重ならずに縦に並ぶ。
+   以前は案内だけを上端に固定（position: fixed）していたので、案内が題名と「使い方」を丸ごと、
+   幅によってはタブの上側も覆っていた（2026-12-07。pado・smrm の .app-top と同じ形） */
+.app-top {
     position: sticky;
     top: 0;
     z-index: 100;
+}
+
+.app-header {
+    /* 影を下の案内・タブの上に出す */
+    position: relative;
+    z-index: 2;
     background: var(--primary);
     color: #fff;
     padding: 0 16px;
@@ -176,17 +185,15 @@ ul, ol {
 
 /* --- 7. Update Banner --- */
 #update-banner {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
+    /* .app-top の中で題名とタブの間に並ぶ。影をタブの上に出す */
+    position: relative;
+    z-index: 1;
     background: var(--warning);
     color: var(--text);
     padding: 10px 16px;
     text-align: center;
     font-size: 14px;
     font-weight: 600;
-    z-index: 1000;
     display: none;
     cursor: pointer;
     box-shadow: var(--shadow-lg);
@@ -210,9 +217,6 @@ ul, ol {
 
 /* --- 8. Main Tab Navigation --- */
 #main-tab-nav {
-    position: sticky;
-    top: 48px;
-    z-index: 90;
     background: var(--white);
     display: flex;
     overflow-x: auto;

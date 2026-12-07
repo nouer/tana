@@ -6,12 +6,14 @@
 
 アプリケーション全体で常時表示または条件付きで表示される固定UI要素の仕様。
 
+ヘッダー（1.1）・更新バナー（1.4）・メインタブ（1.2）は、この順に1つの枠 `.app-top`（`position: sticky; top: 0; z-index: 100`）に入れ、枠ごと画面の上に止める。中の3つは重ならずに縦に並ぶので、バナーが出るとその高さの分だけタブと本文が下がる。以前はバナーだけを上端に固定（`position: fixed; top: 0; z-index: 1000`）していたため、バナーが題名と「使い方」を丸ごと覆い、幅によってはタブの上側（上端 48px〜バナーの下端）も覆っていた（2026-12-07。BUG-030 が幅 375・320・1280px、スクロールの上・中・下で、題名・「使い方」・各タブ・「更新する」の真ん中がそれぞれ自身に当たることを見る）。
+
 ### 1.1 アプリヘッダー
 
 | 項目 | 仕様 |
 |------|------|
-| 位置 | `position: sticky; top: 0` |
-| z-index | 100 |
+| 位置 | `.app-top` の先頭（`position: relative`。影を下のバナー・タブの上に出す） |
+| z-index | 2（`.app-top` の中） |
 | 背景色 | `#ffffff`（白） |
 | テキスト色 | `var(--text)`（`#111827`） |
 | 高さ | 48px（`height: 48px; display: flex; align-items: center`） |
@@ -27,8 +29,8 @@
 
 | 項目 | 仕様 |
 |------|------|
-| 位置 | `position: sticky; top: 48px` |
-| z-index | 90 |
+| 位置 | `.app-top` の末尾（ヘッダー、出ていればバナーの下） |
+| z-index | なし（`.app-top` の中で、ヘッダー・バナーの影の下） |
 | 背景色 | `#ffffff` |
 | レイアウト | `display: flex; overflow-x: auto` |
 | スクロールバー | 非表示（`scrollbar-width: none`） |
@@ -73,8 +75,8 @@
 | 項目 | 仕様 |
 |------|------|
 | 要素ID | `update-banner` |
-| 位置 | `position: fixed; top: 0; left: 0; right: 0` |
-| z-index | 1000 |
+| 位置 | `.app-top` の中でヘッダーとメインタブの間（`position: relative`。影をタブの上に出す） |
+| z-index | 1（`.app-top` の中） |
 | 背景色 | `#f59e0b`（warning色） |
 | テキスト色 | `#1f2937` |
 | 表示条件 | Service Workerの新バージョン検出時 |

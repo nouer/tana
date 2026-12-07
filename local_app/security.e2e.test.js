@@ -2240,4 +2240,60 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await waitIdle();
         expect(await page.$$eval('.product-card', c => c.length)).toBeGreaterThanOrEqual(15);
     });
+
+    test('BUG-030: 更新の案内が出ている間も、題名・「使い方」・タブ・案内のボタンが互いに覆われない（幅 375・320・1280、スクロールしても）', async () => {
+        await openFreshPage();
+        await clickTab('products');
+        await page.waitForFunction(() => document.querySelectorAll('.product-card').length >= 15, { polling: 100 });
+        // 起動時のトースト（サンプルの読み込みなど）は閉じる。案内が出ている間のトーストの位置は最後に見る
+        await page.evaluate(() => { showUpdateBanner(); document.getElementById('toast-close').click(); });
+        /** 各要素の真ん中で elementFromPoint を引き、その要素（か中の子）に当たるか。タブは横に流れるので、1つずつ並びの真ん中へ寄せてから見る */
+        const hits = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+            const hitAt = (el) => {
+                const r = el.getBoundingClientRect();
+                const x = r.left + r.width / 2;
+                const y = r.top + r.height / 2;
+                const got = document.elementFromPoint(x, y);
+                const ok = !!got && (got === el || el.contains(got));
+                return ok ? 'ok' : `${Math.round(x)},${Math.round(y)} は ${got ? (got.id || got.className || got.tagName) : 'なし'}`;
+            };
+            const nav = document.getElementById('main-tab-nav');
+            const out = {
+                title: hitAt(document.querySelector('.app-header h1')),
+                manual: hitAt(document.getElementById('header-manual-link')),
+                update: hitAt(document.getElementById('update-btn'))
+            };
+            for (const btn of nav.querySelectorAll('.tab-btn')) {
+                const b = btn.getBoundingClientRect();
+                const n = nav.getBoundingClientRect();
+                nav.scrollLeft += (b.left + b.width / 2) - (n.left + n.width / 2);
+                out[btn.dataset.tab] = hitAt(btn);
+            }
+            nav.scrollLeft = 0;
+            resolve(out);
+        }))));
+        const expected = { title: 'ok', manual: 'ok', update: 'ok', dashboard: 'ok', products: 'ok', transactions: 'ok', inventory: 'ok', reports: 'ok', settings: 'ok' };
+        for (const width of [375, 320, 1280]) {
+            await page.setViewport({ width, height: 640 });
+            const max = await page.evaluate(() => document.scrollingElement.scrollHeight - window.innerHeight);
+            expect([width, max > 400]).toEqual([width, true]);
+            for (const top of [0, Math.floor(max / 2), max]) {
+                await page.evaluate(y => window.scrollTo({ top: y, behavior: 'instant' }), top);
+                expect(await page.evaluate(() => Math.round(window.scrollY))).toBe(top);
+                expect({ width, top, ...(await hits()) }).toEqual({ width, top, ...expected });
+            }
+        }
+        // 案内が出ている間のトーストは、案内の下に出て「更新する」を覆わない（1b85b67 の placeToast）
+        await page.setViewport({ width: 375, height: 640 });
+        await page.evaluate(() => { window.scrollTo({ top: 0, behavior: 'instant' }); showToast('お知らせがあります', 'info'); });
+        // 出るときのアニメーション（上から 12px 下りる）が終わってから測る。幅が変わって案内の高さが変わった分は、ResizeObserver が合わせ直している
+        await page.waitForFunction(() => document.getElementById('toast').getAnimations().length === 0, { polling: 50 });
+        const toast = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve({
+            top: document.getElementById('toast').getBoundingClientRect().top,
+            bannerBottom: document.getElementById('update-banner').getBoundingClientRect().bottom
+        })))));
+        expect(toast.top).toBeGreaterThanOrEqual(toast.bannerBottom);
+        const withToast = await hits();
+        expect([withToast.title, withToast.manual, withToast.update]).toEqual(['ok', 'ok', 'ok']);
+    });
 });
