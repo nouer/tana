@@ -1126,6 +1126,28 @@ function adjustLimitError(tx, countItem) {
 }
 
 /**
+ * 取引の中で、種別の上限を超える数量なのに、それを直す根拠（完了した棚卸の上限超えの品目と差が一致）が無いものを探す。
+ * 取り込みでは、既存のデータと取り込むデータを合わせた後の取引と棚卸で確かめる（棚卸だけを上書きして根拠を壊さない）
+ * @param {object[]} transactions
+ * @param {object[]} counts
+ * @returns {object|null} 最初に見つかった取引。無ければ null
+ */
+function findUnjustifiedOverLimit(transactions, counts) {
+    var completedItems = new Map();
+    (counts || []).forEach(function (c) {
+        if (c && c.status === 'completed' && Array.isArray(c.items)) {
+            completedItems.set(c.id, new Map(c.items.map(function (it) { return [it.productId, it]; })));
+        }
+    });
+    for (var i = 0; i < (transactions || []).length; i++) {
+        var t = transactions[i];
+        var item = t.countId && completedItems.has(t.countId) ? completedItems.get(t.countId).get(t.productId) : undefined;
+        if (adjustLimitError(t, item)) return t;
+    }
+    return null;
+}
+
+/**
  * 古い版で入った、同じ商品が2行以上ある進行中の棚卸の品目を調べる（T4）
  * - 数（actualQuantity と status）が同じ行どうしは1行にまとめる（最初に出た位置に残す。足し合わせない）
  * - 数が違う行の組は conflicts に入れ、利用者に選ばせる。既定は後に入っている行（defaultIndex）
@@ -1778,6 +1800,7 @@ var TanaCalcExports = {
     findStockOverflow: findStockOverflow,
     isStockOverflow: isStockOverflow,
     isOverflowCorrection: isOverflowCorrection,
+    findUnjustifiedOverLimit: findUnjustifiedOverLimit,
     findDuplicateCountItems: findDuplicateCountItems,
     resolveDuplicateCountItem: resolveDuplicateCountItem,
     MAX_STOCK: MAX_STOCK,

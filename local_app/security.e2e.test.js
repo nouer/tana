@@ -1844,8 +1844,14 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         for (const s of ['products', 'stock_transactions', 'inventory_counts']) expect([s, (await dbAll(s)).length]).toEqual([s, before[s]]);
         expect(await stockOf('ov1')).toBe(10);
 
-        // 直す調整を外したファイル（上限を超えたまま）は今どおり拒否する
         const exported = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        // 直した棚卸だけを進行中に戻すファイル（取引は無し）は、残る調整の根拠を壊すので拒否する（codex R1-1）
+        const reopened = { ...exported, stock_transactions: [], inventory_counts: exported.inventory_counts.map(c => ({
+            ...c, status: 'in_progress', completedAt: undefined, varianceReport: undefined,
+            items: c.items.map(i => ({ ...i, actualQuantity: null, status: 'uncounted' })) })) };
+        expect(await importFile(writeTmp('ovf-reopen.json', reopened))).toMatch(/インポートエラー: 上限を超える棚卸の調整/);
+        expect((await dbAll('inventory_counts'))[0].status).toBe('completed');
+        // 直す調整を外したファイル（上限を超えたまま）は今どおり拒否する
         const broken = { ...exported, stock_transactions: exported.stock_transactions.filter(t => t.id !== correction.id), inventory_counts: [] };
         await deleteAllViaButton();
         expect(await importFile(writeTmp('ovf-broken.json', broken))).toMatch(/インポートエラー: 在庫が上限/);

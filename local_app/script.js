@@ -2690,6 +2690,15 @@ function applyImport(tx, data, options, existingProducts, existingCounts, existi
         }
     }));
     const fileCountIds = new Set(importedCounts.map(c => c.id));
+    // 上限を超える調整（棚卸で上限超えの在庫を直したもの）は、既存と合わせた後も根拠の棚卸と一致すること。
+    // 棚卸だけを上書きして根拠を壊すと、その後のバックアップが取り込めなくなる
+    const mergedTx = new Map((existingTransactions || []).map(t => [t.id, t]));
+    data.stock_transactions.forEach(t => { if (!(options.skipExisting && mergedTx.has(t.id))) mergedTx.set(t.id, t); });
+    const mergedCounts = existingCounts.filter(c => !fileCountIds.has(c.id)).concat(importedCounts);
+    const unjustified = window.TanaCalc.findUnjustifiedOverLimit([...mergedTx.values()], mergedCounts);
+    if (unjustified) {
+        throw new Error('上限を超える棚卸の調整（' + unjustified.id + '）と、その棚卸の記録が合わなくなります。データは変更していません');
+    }
     const inProgress = existingCounts.filter(c => c.status === 'in_progress' && !fileCountIds.has(c.id)).length
         + importedCounts.filter(c => c.status === 'in_progress').length;
     if (inProgress > 1) throw new Error('進行中の棚卸が2件以上になります。進行中の棚卸を完了または中止してから取り込んでください');
@@ -2782,7 +2791,7 @@ async function importFromFile(file) {
         showToast('インポートが完了しました' + note, 'success');
     } catch (err) {
         console.error('Import failed:', err);
-        const known = err && /^(取引の商品|進行中の棚卸|商品コードの振り直し|在庫が上限)/.test(err.message);
+        const known = err && /^(取引の商品|進行中の棚卸|商品コードの振り直し|在庫が上限|上限を超える棚卸の調整)/.test(err.message);
         showToast('インポートエラー: ' + (known ? err.message : '書き込みに失敗しました。データは変更していません'), 'error');
     }
     await initAppSettings();

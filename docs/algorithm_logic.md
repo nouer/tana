@@ -791,7 +791,7 @@ isOverflowCorrection(tx, item) =
     かつ tx.quantity === item.actualQuantity - item.systemQuantity     // 結果の在庫は数えた実数＝範囲内
 ```
 
-インポートも同じ規則で通す。`TRANSACTION_SCHEMA.quantity` と `COUNT_ITEM_SCHEMA.systemQuantity` の範囲は安全な整数にし、種別ごとの上限（`quantityLimit`）は `validateImportData` で見る。上限を超える調整は、`countId` がファイルの完了した棚卸を指し、その品目と `isOverflowCorrection` が成り立つときだけ受け付ける（そのため棚卸を取引より先に検証する）。完了した棚卸で、上限を超えた品目の実数が 0〜999999 でなければ拒否する。取り込み後の商品ごとの在庫が ±`MAX_STOCK` に収まることは、これまでどおり `findStockOverflow` で確かめる（直す調整を外したファイルは拒否される）。
+インポートも同じ規則で通す。`TRANSACTION_SCHEMA.quantity` と `COUNT_ITEM_SCHEMA.systemQuantity` の範囲は安全な整数にし、種別ごとの上限（`quantityLimit`）は `validateImportData` で見る。上限を超える調整は、`countId` がファイルの完了した棚卸を指し、その品目と `isOverflowCorrection` が成り立つときだけ受け付ける（そのため棚卸を取引より先に検証する）。完了した棚卸で、上限を超えた品目の実数が 0〜999999 でなければ拒否する。取り込み後の商品ごとの在庫が ±`MAX_STOCK` に収まることは、これまでどおり `findStockOverflow` で確かめる（直す調整を外したファイルは拒否される）。書き込む前には、既存と合わせた後の取引と棚卸で `findUnjustifiedOverLimit` を見て、根拠の棚卸を上書きで壊す取り込み（直した棚卸だけを進行中に戻すなど）も拒否する。
 
 同じ商品が2行ある古い進行中の棚卸（T4）は `findDuplicateCountItems(items)` で調べる。数（`status` と `actualQuantity`）が同じ行は最初の位置の1行にまとめ（足し合わせない）、違う行の組は `conflicts`（位置と、既定にする後ろの行）として返す。`resolveDuplicateCountItem(items, productId, index)` は選んだ行の数で最初の位置の1行にした新しい配列を返す。
 

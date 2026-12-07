@@ -1701,6 +1701,21 @@ describe('在庫の上限超えを棚卸で直す（T3）', () => {
     });
 });
 
+describe('上限超えの調整の根拠（T3・codex R1-1）', () => {
+    test('UT-OVF-004: findUnjustifiedOverLimit は、根拠の完了した棚卸と合わない上限超えの調整を見つける', () => {
+        const ADJ = TanaCalc.MAX_ADJUST_QUANTITY;
+        const OVER = 2 * ADJ;
+        const items = [{ productId: 'p1', systemQuantity: OVER, actualQuantity: 10, status: 'counted' }];
+        const fix = { id: 'a1', productId: 'p1', transactionType: 'adjust', quantity: 10 - OVER, countId: 'k1' };
+        const normal = { id: 'r1', productId: 'p1', transactionType: 'receive', quantity: 5 };
+        expect(TanaCalc.findUnjustifiedOverLimit([normal, fix], [{ id: 'k1', status: 'completed', items }])).toBeNull();
+        // 棚卸が進行中に戻された・無い・差が違う → 根拠が無い
+        expect(TanaCalc.findUnjustifiedOverLimit([fix], [{ id: 'k1', status: 'in_progress', items }])).toBe(fix);
+        expect(TanaCalc.findUnjustifiedOverLimit([fix], [])).toBe(fix);
+        expect(TanaCalc.findUnjustifiedOverLimit([fix], [{ id: 'k1', status: 'completed', items: [{ ...items[0], actualQuantity: 11 }] }])).toBe(fix);
+    });
+});
+
 describe('重複行の古い棚卸をまとめる（T4）', () => {
     const it_ = (pid, o) => ({ productId: pid, productName: pid, productCode: pid, unit: '個', systemQuantity: 3, actualQuantity: null, status: 'uncounted', ...o });
 
