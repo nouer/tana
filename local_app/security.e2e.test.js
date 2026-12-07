@@ -1773,6 +1773,145 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
     });
 
     // =========================================================================
+    // OVF・DUP: 古い版で入った記録を棚卸で直す（T3・T4）
+    // =========================================================================
+
+    const ADJ_MAX = 999999000 + 999999; // MAX_ADJUST_QUANTITY
+    /** 進行中の棚卸の品目を、画面に出ている順で返す（名前・理論・実数・上限超えの表示） */
+    const countRows = () => page.$$eval('#active-count-section .count-item', els => els.map(el => ({
+        name: el.querySelector('.count-item-name').textContent,
+        system: el.querySelector('.count-item-system').textContent,
+        overflow: el.querySelector('.count-item-overflow') ? el.querySelector('.count-item-overflow').textContent : null,
+    })));
+
+    test('OVF-001: 在庫が上限を超えた商品があっても棚卸を始められ、その行に注意が出て、数えて完了すると在庫がその数になり、書き出しを取り込める（T3）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'ov1', productCode: 'OV-1', name: '上限超え' }), P({ id: 'ok1', productCode: 'OK-1', name: '普通' })]);
+        // 古い版で入った記録（調整2件で在庫が 2,001,997,998。今の版の画面・取り込みでは作れない）
+        await dbPut('stock_transactions', [
+            T({ id: 'ov-a', productId: 'ov1', transactionType: 'adjust', quantity: ADJ_MAX }),
+            T({ id: 'ov-b', productId: 'ov1', transactionType: 'adjust', quantity: ADJ_MAX }),
+            T({ id: 'ok-a', productId: 'ok1', quantity: 3 }),
+        ]);
+        await reload();
+        await clickTab('inventory');
+        await resetToast();
+        await click('#start-count-btn');
+        await waitToast(/棚卸を開始しました/);
+        await waitIdle();
+        const rows = await countRows();
+        expect(rows.find(r => r.name === '上限超え').overflow).toBe('在庫の記録が上限を超えています（入力の誤りの可能性）');
+        expect(rows.find(r => r.name === '普通').overflow).toBeNull();
+
+        // 数えずに今の在庫で埋めて完了しようとすると止める（上限を超えたまま残さない）
+        await resetToast();
+        await clickButtonByText('#active-count-section', '棚卸完了');
+        await confirmOk();
+        await page.waitForFunction(() => /未カウント/.test(document.querySelector('#confirm-dialog .confirm-message').textContent), { polling: 50 });
+        await click('#confirm-ok-btn');
+        await waitToast(/上限を超えている品目（上限超え）は、棚卸で数えた実数を入れてから完了してください/);
+        expect((await dbAll('inventory_counts'))[0].status).toBe('in_progress');
+
+        // 数えて（10）完了する
+        const idx = rows.findIndex(r => r.name === '上限超え');
+        await page.evaluate((i) => document.querySelectorAll('#active-count-section .count-item')[i].click(), idx);
+        await numpadOpened();
+        await click('.numpad-btn[data-numpad="C"]');
+        await click('.numpad-btn[data-numpad="1"]');
+        await click('.numpad-btn[data-numpad="0"]');
+        await click('#numpad-confirm-btn');
+        await waitIdle();
+        await resetToast();
+        await clickButtonByText('#active-count-section', '棚卸完了');
+        await confirmOk();
+        await page.waitForFunction(() => /未カウント/.test(document.querySelector('#confirm-dialog .confirm-message').textContent), { polling: 50 });
+        await click('#confirm-ok-btn');
+        await waitToast(/棚卸完了/);
+        expect(await stockOf('ov1')).toBe(10);
+        expect(await stockOf('ok1')).toBe(3);
+        const completed = (await dbAll('inventory_counts'))[0];
+        const ovItem = completed.items.find(i => i.productId === 'ov1');
+        expect([completed.status, ovItem.systemQuantity, ovItem.actualQuantity]).toEqual(['completed', 2 * ADJ_MAX, 10]);
+        const correction = (await dbAll('stock_transactions')).find(t => t.countId === completed.id && t.productId === 'ov1');
+        expect(correction.quantity).toBe(10 - 2 * ADJ_MAX);
+
+        // 完了後のバックアップを書き出して、全削除してから取り込める
+        const before = {};
+        for (const s of ['products', 'stock_transactions', 'inventory_counts']) before[s] = (await dbAll(s)).length;
+        const file = await exportViaButton();
+        await deleteAllViaButton();
+        expect(await importFile(file)).toMatch(/インポートが完了しました/);
+        for (const s of ['products', 'stock_transactions', 'inventory_counts']) expect([s, (await dbAll(s)).length]).toEqual([s, before[s]]);
+        expect(await stockOf('ov1')).toBe(10);
+
+        // 直す調整を外したファイル（上限を超えたまま）は今どおり拒否する
+        const exported = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        const broken = { ...exported, stock_transactions: exported.stock_transactions.filter(t => t.id !== correction.id), inventory_counts: [] };
+        await deleteAllViaButton();
+        expect(await importFile(writeTmp('ovf-broken.json', broken))).toMatch(/インポートエラー: 在庫が上限/);
+        expect(pageErrors).toEqual([]);
+    });
+
+    test('DUP-001: 同じ商品が2行ある古い進行中の棚卸は、数が同じなら開いたときに1行にまとめる（T4）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'd1', productCode: 'D-1', name: '重複A' }), P({ id: 'd2', productCode: 'D-2', name: '重複なし' })]);
+        const row = (pid, name, o) => ({ productId: pid, productName: name, productCode: pid, unit: '個', systemQuantity: 4, actualQuantity: null, status: 'uncounted', ...o });
+        await dbPut('inventory_counts', [{ id: 'kd', countDate: '2026-12-01', status: 'in_progress', createdAt: '2026-12-01T00:00:00.000Z',
+            items: [row('d1', '重複A', { actualQuantity: 6, status: 'counted' }), row('d2', '重複なし'), row('d1', '重複A', { actualQuantity: 6, status: 'counted' })] }]);
+        await reload();
+        await resetToast();
+        await clickTab('inventory');
+        await waitIdle();
+        await waitToast(/同じ商品の行を1行にまとめました/);
+        expect((await countRows()).map(r => r.name)).toEqual(['重複A', '重複なし']);
+        const saved = (await dbAll('inventory_counts'))[0];
+        expect(saved.items.map(i => [i.productId, i.actualQuantity])).toEqual([['d1', 6], ['d2', null]]);
+        // まとめた後は完了できる（足し合わせない: 6 のまま）
+        await resetToast();
+        await clickButtonByText('#active-count-section', '棚卸完了');
+        await confirmOk();
+        await page.waitForFunction(() => /未カウント/.test(document.querySelector('#confirm-dialog .confirm-message').textContent), { polling: 50 });
+        await click('#confirm-ok-btn');
+        await waitToast(/棚卸完了/);
+        expect(await stockOf('d1')).toBe(6);
+        expect(pageErrors).toEqual([]);
+    });
+
+    test('DUP-002: 数が違う2行は並べて「どちらが正しい数ですか」と選ばせ（初期は後から入れた数）、選ぶと1行になり完了できる（T4）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [P({ id: 'd1', productCode: 'D-1', name: '重複A' }), P({ id: 'd2', productCode: 'D-2', name: '重複なし' })]);
+        const row = (pid, name, o) => ({ productId: pid, productName: name, productCode: pid, unit: '個', systemQuantity: 4, actualQuantity: null, status: 'uncounted', ...o });
+        await dbPut('inventory_counts', [{ id: 'kd', countDate: '2026-12-01', status: 'in_progress', createdAt: '2026-12-01T00:00:00.000Z',
+            items: [row('d1', '重複A', { actualQuantity: 2, status: 'counted' }), row('d2', '重複なし', { actualQuantity: 4, status: 'counted' }), row('d1', '重複A', { actualQuantity: 7, status: 'counted' })] }]);
+        await reload();
+        await clickTab('inventory');
+        await waitIdle();
+        // 2行を並べて選ばせる。初期は後から入れた数（7）
+        const dup = await page.$eval('#active-count-section .count-dup', el => ({
+            title: el.querySelector('.count-dup-title').textContent,
+            options: [...el.querySelectorAll('input[type="radio"]')].map(r => ({ label: r.closest('label').textContent.trim(), checked: r.checked })),
+        }));
+        expect(dup.title).toBe('重複A: 同じ商品が2行あります。どちらが正しい数ですか');
+        expect(dup.options).toEqual([{ label: '実数: 2 個', checked: false }, { label: '実数: 7 個', checked: true }]);
+        // 選ぶまでは完了できない（ボタンを押せない）
+        expect(await page.evaluate(() => [...document.querySelectorAll('#active-count-section button')].find(b => b.textContent === '棚卸完了').disabled)).toBe(true);
+        expect((await dbAll('inventory_counts'))[0].items.length).toBe(3);
+        // 2 を選んで決める → 1行（2）。足し合わせない
+        await page.evaluate(() => { document.querySelectorAll('#active-count-section .count-dup input[type="radio"]')[0].click(); });
+        await click('#active-count-section .count-dup button');
+        await waitIdle();
+        expect(await page.$('#active-count-section .count-dup')).toBeNull();
+        expect((await countRows()).map(r => r.name)).toEqual(['重複A', '重複なし']);
+        expect((await dbAll('inventory_counts'))[0].items.map(i => [i.productId, i.actualQuantity])).toEqual([['d1', 2], ['d2', 4]]);
+        await resetToast();
+        await clickButtonByText('#active-count-section', '棚卸完了');
+        await confirmOk();
+        await waitToast(/棚卸完了/);
+        expect(await stockOf('d1')).toBe(2);
+        expect(pageErrors).toEqual([]);
+    });
+
+    // =========================================================================
     // SCN: カメラのクイックスキャン（偽の html5-qrcode で読み取り成功を起こす）
     // =========================================================================
 

@@ -1406,6 +1406,31 @@ select {
     color: var(--text);
 }
 
+.count-item-overflow {
+    font-size: 12px;
+    color: var(--danger);
+    font-weight: 600;
+}
+
+/* 同じ商品が2行ある古い棚卸で、正しい数を選ぶ欄（T4） */
+.count-dup {
+    border: 1px solid var(--warning);
+    border-radius: var(--radius);
+    padding: 12px;
+    margin-bottom: 8px;
+    background: var(--white);
+}
+
+.count-dup-title {
+    font-weight: 600;
+    margin-bottom: 8px;
+}
+
+.count-dup-option {
+    display: block;
+    margin-bottom: 6px;
+}
+
 .count-variance {
     font-size: 12px;
     color: var(--warning);

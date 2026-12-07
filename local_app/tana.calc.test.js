@@ -1638,3 +1638,98 @@ describe('商品の価格の小数（取り込みと同じ規則）', () => {
         expect(TanaCalc.formatAmount(999999999)).toBe('999,999,999');
     });
 });
+
+// ============================================================
+// 在庫の上限超えを棚卸で直す（T3）・重複行の古い棚卸をまとめる（T4）
+// ============================================================
+describe('在庫の上限超えを棚卸で直す（T3）', () => {
+    const MAX = TanaCalc.MAX_STOCK;
+    const ADJ = TanaCalc.MAX_ADJUST_QUANTITY;
+    const OVER = 2 * ADJ; // 調整2件ぶん。直す調整は MAX_ADJUST_QUANTITY を超える
+    const item = (o) => ({ productId: 'p1', productName: 'n', productCode: 'c', unit: '個', systemQuantity: 0, actualQuantity: 0, status: 'counted', ...o });
+    const count = (items, o) => ({ id: 'k1', countDate: '2026-12-07', status: 'completed', items, createdAt: '2026-12-07T00:00:00.000Z', completedAt: '2026-12-07T00:00:00.000Z', ...o });
+    const adj = (q, o) => ({ id: 'a1', productId: 'p1', transactionType: 'adjust', quantity: q, date: '2026-12-07', lotNumber: '', expiryDate: '', notes: '', countId: 'k1', createdAt: '2026-12-07T00:00:00.000Z', ...o });
+    const file = (o) => ({ appName: 'tana', products: [{ id: 'p1', name: 'n', category: 'retail' }], stock_transactions: [], inventory_counts: [], ...o });
+
+    test('UT-OVF-001: isStockOverflow は ±MAX_STOCK を超える在庫だけ true', () => {
+        expect(TanaCalc.isStockOverflow(MAX)).toBe(false);
+        expect(TanaCalc.isStockOverflow(-MAX)).toBe(false);
+        expect(TanaCalc.isStockOverflow(MAX + 1)).toBe(true);
+        expect(TanaCalc.isStockOverflow(-MAX - 1)).toBe(true);
+    });
+
+    test('UT-OVF-002: 上限を超えた品目を数えて完了するときだけ、上限を超える調整と帳簿在庫を許す', () => {
+        const ok = count([item({ systemQuantity: OVER, actualQuantity: 10 })]);
+        expect(TanaCalc.validateCountCompletion(ok, [adj(10 - OVER)])).toBeNull();
+        // 数えずに今の在庫で埋めた（実数が上限を超えたまま）なら完了させない
+        const filled = count([item({ systemQuantity: OVER, actualQuantity: OVER })]);
+        expect(TanaCalc.validateCountCompletion(filled, [])).toMatch(/上限を超えている品目.*数えた実数/);
+        // 帳簿在庫が上限内なのに上限を超える調整は拒否（今どおり）
+        expect(TanaCalc.validateCountCompletion(count([item({ systemQuantity: 5, actualQuantity: 10 })]), [adj(ADJ + 1)])).toMatch(/調整/);
+        // 差が合わない調整も拒否
+        expect(TanaCalc.validateCountCompletion(ok, [adj(11 - OVER)])).toMatch(/調整/);
+        // 重複した品目は今どおり拒否
+        expect(TanaCalc.validateCountCompletion(count([item({ systemQuantity: 1 }), item({ systemQuantity: 1 })]), [])).toMatch(/2回/);
+    });
+
+    test('UT-OVF-003: 取り込み: 上限を超えた在庫を棚卸で直した記録（直す前の取引・完了した棚卸・調整）は受け付け、ほかの上限超えは拒否する', () => {
+        const before = [
+            { id: 't1', productId: 'p1', transactionType: 'adjust', quantity: ADJ, date: '2026-12-01', createdAt: '2026-12-01T00:00:00.000Z' },
+            { id: 't2', productId: 'p1', transactionType: 'adjust', quantity: ADJ, date: '2026-12-01', createdAt: '2026-12-01T00:00:00.000Z' },
+        ];
+        const fixed = file({
+            stock_transactions: [...before, adj(10 - OVER)],
+            inventory_counts: [count([item({ systemQuantity: OVER, actualQuantity: 10 })])],
+        });
+        const r = TanaCalc.validateImportData(fixed);
+        expect(r.errors).toEqual([]);
+        expect(r.valid).toBe(true);
+        expect(r.data.stock_transactions.map(t => t.quantity)).toEqual([ADJ, ADJ, 10 - OVER]);
+        expect(r.data.inventory_counts[0].items[0].systemQuantity).toBe(OVER);
+        // 棚卸を指さない上限超えの調整は拒否
+        expect(TanaCalc.validateImportData(file({ stock_transactions: [...before, adj(10 - OVER, { countId: undefined })],
+            inventory_counts: [count([item({ systemQuantity: OVER, actualQuantity: 10 })])] })).valid).toBe(false);
+        // 棚卸の差と合わない上限超えの調整は拒否
+        expect(TanaCalc.validateImportData(file({ stock_transactions: [...before, adj(9 - OVER)],
+            inventory_counts: [count([item({ systemQuantity: OVER, actualQuantity: 10 })])] })).valid).toBe(false);
+        // 完了した棚卸で、上限を超えた品目の実数が数えた範囲（0〜999999）に無いものは拒否
+        expect(TanaCalc.validateImportData(file({ inventory_counts: [count([item({ systemQuantity: OVER, actualQuantity: -5 })])] })).valid).toBe(false);
+        // 進行中の棚卸は、上限を超えた帳簿在庫をそのまま持てる（始めた棚卸の書き出しを戻せる）
+        expect(TanaCalc.validateImportData(file({ inventory_counts: [count([item({ systemQuantity: OVER, actualQuantity: null, status: 'uncounted' })], { status: 'in_progress', completedAt: undefined })] })).valid).toBe(true);
+        // 上限内の普通の取引の上限は今どおり
+        expect(TanaCalc.validateImportData(file({ stock_transactions: [{ id: 'r1', productId: 'p1', transactionType: 'receive', quantity: 1000000, date: '2026-12-01' }] })).valid).toBe(false);
+    });
+});
+
+describe('重複行の古い棚卸をまとめる（T4）', () => {
+    const it_ = (pid, o) => ({ productId: pid, productName: pid, productCode: pid, unit: '個', systemQuantity: 3, actualQuantity: null, status: 'uncounted', ...o });
+
+    test('UT-DUP-001: 数が同じ重複は1行にまとめ（最初の位置に残す）、違えば選ばせる組にする。足し合わせない', () => {
+        const items = [it_('a'), it_('b', { actualQuantity: 4, status: 'counted' }), it_('a'), it_('c'), it_('b', { actualQuantity: 4, status: 'counted' })];
+        const r = TanaCalc.findDuplicateCountItems(items);
+        expect(r.merged.map(i => i.productId)).toEqual(['a', 'b', 'c']);
+        expect(r.merged[1].actualQuantity).toBe(4);
+        expect(r.mergedCount).toBe(2);
+        expect(r.conflicts).toEqual([]);
+
+        const diff = [it_('a', { actualQuantity: 2, status: 'counted' }), it_('b'), it_('a', { actualQuantity: 5, status: 'counted' })];
+        const d = TanaCalc.findDuplicateCountItems(diff);
+        expect(d.conflicts).toEqual([{ productId: 'a', indices: [0, 2], defaultIndex: 2 }]);
+        expect(d.merged).toBeNull();
+        // 数えた行と数えていない行も「違う数」
+        expect(TanaCalc.findDuplicateCountItems([it_('a'), it_('a', { actualQuantity: 0, status: 'counted' })]).conflicts.length).toBe(1);
+        // 重複が無ければ何もしない
+        expect(TanaCalc.findDuplicateCountItems([it_('a'), it_('b')])).toEqual({ merged: null, mergedCount: 0, conflicts: [] });
+    });
+
+    test('UT-DUP-002: 選んだ行の数で1行にする（最初の位置に置く。足し合わせない）', () => {
+        const diff = [it_('a', { actualQuantity: 2, status: 'counted' }), it_('b'), it_('a', { actualQuantity: 5, status: 'counted' })];
+        const out = TanaCalc.resolveDuplicateCountItem(diff, 'a', 2);
+        expect(out.map(i => [i.productId, i.actualQuantity])).toEqual([['a', 5], ['b', null]]);
+        expect(TanaCalc.resolveDuplicateCountItem(diff, 'a', 0).map(i => i.actualQuantity)).toEqual([2, null]);
+        // 選んだ行がその商品の行でなければ拒否
+        expect(() => TanaCalc.resolveDuplicateCountItem(diff, 'a', 1)).toThrow();
+        // 元の配列は変えない
+        expect(diff.length).toBe(3);
+    });
+});

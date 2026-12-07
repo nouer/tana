@@ -990,7 +990,8 @@ var TRANSACTION_SCHEMA = {
     id: F.id(),
     productId: F.id(),
     transactionType: F.oneOf(TRANSACTION_TYPES, true),
-    quantity: F.int(-MAX_ADJUST_QUANTITY, MAX_ADJUST_QUANTITY, true),
+    // 上限（種別ごと。quantityLimit）は validateImportData で見る。棚卸で上限超えの在庫を直す調整だけはそれを超えてよい（isOverflowCorrection）
+    quantity: F.int(-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, true),
     date: F.date(true),
     lotNumber: F.str(50),
     expiryDate: F.custom(function (value) {
@@ -1009,7 +1010,8 @@ var COUNT_ITEM_SCHEMA = {
     productCode: F.str(50),
     photo: photoSpec,
     unit: F.str(20),
-    systemQuantity: F.int(-MAX_STOCK, MAX_STOCK),
+    // 帳簿在庫は上限（±MAX_STOCK）を超えていることがある（入力の誤り。棚卸で数え直して直す）
+    systemQuantity: F.int(-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
     // 完了した棚卸では、数えなかった品目に帳簿在庫（負もありうる）が入る。進行中の棚卸は 0〜MAX_QUANTITY（下の検査）
     actualQuantity: F.int(-MAX_STOCK, MAX_STOCK),
     status: F.oneOf(['uncounted', 'counted'])
@@ -1089,6 +1091,99 @@ function validateSettingValue(key, value) {
 }
 
 /**
+ * 在庫の記録が上限（±MAX_STOCK）を超えているか。画面の保存・取り込みでは作れないが、古い版で入った記録に残りうる
+ * @param {number} stock
+ * @returns {boolean}
+ */
+function isStockOverflow(stock) {
+    return typeof stock === 'number' && Math.abs(stock) > MAX_STOCK;
+}
+
+/** 完了した棚卸の品目: 帳簿在庫が上限を超えていれば、数えた実数（0〜MAX_QUANTITY）が入っていること */
+function overflowItemCounted(item) {
+    if (!item || !isStockOverflow(item.systemQuantity)) return true;
+    return item.status === 'counted' && Number.isSafeInteger(item.actualQuantity)
+        && item.actualQuantity >= 0 && item.actualQuantity <= MAX_QUANTITY;
+}
+
+/**
+ * 上限を超えた在庫を棚卸で直す調整か: 棚卸の品目の帳簿在庫が上限を超え、数えた実数との差がちょうどこの数量
+ * （結果の在庫は数えた実数＝範囲内に戻る）
+ * @param {object} tx - 取引
+ * @param {object} [countItem] - tx.countId の棚卸の、同じ商品の品目
+ */
+function isOverflowCorrection(tx, countItem) {
+    return !!tx && tx.transactionType === 'adjust' && !!countItem && countItem.productId === tx.productId
+        && isStockOverflow(countItem.systemQuantity) && overflowItemCounted(countItem)
+        && tx.quantity === countItem.actualQuantity - countItem.systemQuantity;
+}
+
+/** 取引の数量が種別の上限を超えていればその理由（棚卸で上限超えの在庫を直す調整は除く）。問題なければ null */
+function adjustLimitError(tx, countItem) {
+    if (Math.abs(tx.quantity) <= quantityLimit(tx.transactionType)) return null;
+    if (isOverflowCorrection(tx, countItem)) return null;
+    return quantityLimit(tx.transactionType) + 'を超えています';
+}
+
+/**
+ * 古い版で入った、同じ商品が2行以上ある進行中の棚卸の品目を調べる（T4）
+ * - 数（actualQuantity と status）が同じ行どうしは1行にまとめる（最初に出た位置に残す。足し合わせない）
+ * - 数が違う行の組は conflicts に入れ、利用者に選ばせる。既定は後に入っている行（defaultIndex）
+ * @param {object[]} items
+ * @returns {{merged: object[]|null, mergedCount: number, conflicts: {productId: string, indices: number[], defaultIndex: number}[]}}
+ *   merged は数が同じ重複をまとめた後の品目（まとめるものが無ければ null）。conflicts の indices は (merged || items) の位置
+ */
+function findDuplicateCountItems(items) {
+    var list = Array.isArray(items) ? items : [];
+    var keyOf = function (it) { return (it.status === 'counted' ? 'c' : 'u') + ':' + (it.status === 'counted' ? it.actualQuantity : ''); };
+    var groups = new Map();
+    list.forEach(function (it, i) {
+        if (!groups.has(it.productId)) groups.set(it.productId, []);
+        groups.get(it.productId).push(i);
+    });
+    var drop = new Set();
+    groups.forEach(function (indices) {
+        if (indices.length < 2) return;
+        var first = keyOf(list[indices[0]]);
+        if (indices.every(function (i) { return keyOf(list[i]) === first; })) {
+            indices.slice(1).forEach(function (i) { drop.add(i); });
+        }
+    });
+    var base = drop.size ? list.filter(function (_, i) { return !drop.has(i); }) : list;
+    var conflicts = [];
+    var seen = new Map();
+    base.forEach(function (it, i) {
+        if (!seen.has(it.productId)) seen.set(it.productId, []);
+        seen.get(it.productId).push(i);
+    });
+    seen.forEach(function (indices, productId) {
+        if (indices.length > 1) conflicts.push({ productId: productId, indices: indices, defaultIndex: indices[indices.length - 1] });
+    });
+    return { merged: drop.size ? base : null, mergedCount: drop.size, conflicts: conflicts };
+}
+
+/**
+ * 重複した品目のうち、選んだ行の数で1行にする（最初に出た位置に置く。足し合わせない。元の配列は変えない）
+ * @param {object[]} items
+ * @param {string} productId
+ * @param {number} chosenIndex - items の中の、残す数を持つ行の位置
+ * @returns {object[]}
+ */
+function resolveDuplicateCountItem(items, productId, chosenIndex) {
+    var chosen = items[chosenIndex];
+    if (!chosen || chosen.productId !== productId) throw new Error('選んだ行がその商品の行ではありません');
+    var placed = false;
+    var out = [];
+    items.forEach(function (it) {
+        if (it.productId !== productId) { out.push(it); return; }
+        if (placed) return;
+        placed = true;
+        out.push(Object.assign({}, it, { actualQuantity: chosen.actualQuantity, status: chosen.status }));
+    });
+    return out;
+}
+
+/**
  * 棚卸の完了で書こうとしている棚卸と調整の取引を、インポートと同じ規則で検証する
  * （完了してから書き出したバックアップが、インポートで拒否されないように）
  * @param {object} completed - 完了した棚卸（status: completed）
@@ -1103,15 +1198,19 @@ function validateCountCompletion(completed, adjustTransactions) {
             return '同じ商品が棚卸に2回入っています（' + (items[i].productName || items[i].productId) + '）。棚卸を中止してやり直してください';
         }
         seen.add(items[i].productId);
-        if (Math.abs(items[i].systemQuantity) > MAX_STOCK) {
-            return '在庫が上限（' + MAX_STOCK + '）を超える商品があるため、棚卸を完了できません（' + (items[i].productName || items[i].productId) + '）';
+        // 在庫の記録が上限を超えている品目は、数えた実数で直すときだけ完了できる（今の在庫で埋めると上限を超えたまま残る）
+        if (!overflowItemCounted(items[i])) {
+            return '在庫の記録が上限を超えている品目（' + (items[i].productName || items[i].productId) + '）は、棚卸で数えた実数を入れてから完了してください';
         }
     }
     var cr = normalizeBySchema(completed, COUNT_SCHEMA);
     if (cr.errors.length) return '棚卸の記録が不正です（' + cr.errors[0].field + ': ' + cr.errors[0].message + '）';
+    var itemByProduct = new Map(items.map(function (it) { return [it.productId, it]; }));
     for (var k = 0; k < adjustTransactions.length; k++) {
         var tr = normalizeBySchema(adjustTransactions[k], TRANSACTION_SCHEMA);
         if (tr.errors.length) return '棚卸の調整が不正です（' + tr.errors[0].field + ': ' + tr.errors[0].message + '）';
+        var limitError = adjustLimitError(tr.value, itemByProduct.get(tr.value.productId));
+        if (limitError) return '棚卸の調整が不正です（quantity: ' + limitError + '）';
     }
     return null;
 }
@@ -1256,12 +1355,6 @@ function validateImportData(data, options) {
     });
     var knownProductIds = new Set(products.ids);
     (Array.isArray(opts.existingProductIds) ? opts.existingProductIds : []).forEach(function (id) { knownProductIds.add(id); });
-    var transactions = normalizeArray('stock_transactions', TRANSACTION_SCHEMA, function (t) {
-        if (!quantitySignMatches(t.transactionType, t.quantity)) return '.quantity: 符号が取引種別に合いません';
-        if (Math.abs(t.quantity) > quantityLimit(t.transactionType)) return '.quantity: ' + quantityLimit(t.transactionType) + 'を超えています';
-        if (!knownProductIds.has(t.productId)) return '.productId: ファイルにも既存のデータにも無い商品を指しています';
-        return null;
-    });
     var inProgress = 0;
     var counts = normalizeArray('inventory_counts', COUNT_SCHEMA, function (c) {
         if (c.status === 'in_progress' && ++inProgress > 1) return '.status: 進行中の棚卸は1件までです';
@@ -1277,6 +1370,27 @@ function validateImportData(data, options) {
                 }
             }
         }
+        if (c.status === 'completed') {
+            for (var m = 0; m < c.items.length; m++) {
+                if (!overflowItemCounted(c.items[m])) {
+                    return '.items[' + m + '].actualQuantity: 在庫の記録が上限を超えた品目は、数えた実数（0〜' + MAX_QUANTITY + '）が要ります';
+                }
+            }
+        }
+        return null;
+    });
+    // 完了した棚卸の品目（棚卸の id → 商品 id → 品目）。上限超えの在庫を直した調整の照合に使う
+    var completedItems = new Map();
+    counts.out.forEach(function (c) {
+        if (c.status === 'completed') completedItems.set(c.id, new Map(c.items.map(function (it) { return [it.productId, it]; })));
+    });
+    var transactions = normalizeArray('stock_transactions', TRANSACTION_SCHEMA, function (t) {
+        if (!quantitySignMatches(t.transactionType, t.quantity)) return '.quantity: 符号が取引種別に合いません';
+        // 種別の上限を超える数量は、棚卸で上限超えの在庫を直した調整（ファイルの完了した棚卸の差と一致）だけ受け付ける
+        var countItem = t.countId && completedItems.has(t.countId) ? completedItems.get(t.countId).get(t.productId) : undefined;
+        var limitError = adjustLimitError(t, countItem);
+        if (limitError) return '.quantity: ' + limitError;
+        if (!knownProductIds.has(t.productId)) return '.productId: ファイルにも既存のデータにも無い商品を指しています';
         return null;
     });
     var settings = normalizeImportSettings(data.settings, push);
@@ -1662,6 +1776,10 @@ var TanaCalcExports = {
     validateSettingValue: validateSettingValue,
     validateCountCompletion: validateCountCompletion,
     findStockOverflow: findStockOverflow,
+    isStockOverflow: isStockOverflow,
+    isOverflowCorrection: isOverflowCorrection,
+    findDuplicateCountItems: findDuplicateCountItems,
+    resolveDuplicateCountItem: resolveDuplicateCountItem,
     MAX_STOCK: MAX_STOCK,
     MAX_ADJUST_QUANTITY: MAX_ADJUST_QUANTITY,
     checkImportFileSize: checkImportFileSize,

@@ -32,6 +32,8 @@ let currentTab = 'dashboard';
 let currentSubTab = {};
 let editingProductId = null;
 let activeCountId = null;
+/** 進行中の棚卸を描いたときの品目（重複の行を選ぶとき、描いた後に変わっていないかを確かめる） */
+let renderedCountItemsJson = '';
 let scanCallback = null;
 let confirmResolve = null;
 let _pendingNotificationHash = null;
@@ -1529,10 +1531,13 @@ async function loadInventoryTab() {
 
     if (activeCounts.length > 0) {
         activeCountId = activeCounts[0].id;
+        // 古い版で入った、同じ商品が数の同じ2行以上ある棚卸は、開いたときに1行にまとめて保存する（T4）
+        const active = await mergeSameDuplicateCountItems(activeCounts[0]);
+        if (!isCurrent()) return;
         if (startSection) startSection.hidden = true;
         if (activeSection) {
             activeSection.hidden = false;
-            renderActiveCount(activeCounts[0]);
+            renderActiveCount(active);
         }
     } else {
         activeCountId = null;
@@ -1618,12 +1623,8 @@ async function startNewCount() {
                 showToast('商品が登録されていません', 'error');
                 return;
             }
+            // 在庫の記録が上限を超えた商品があっても始める（その行に注意を出し、数えた実数で直す。T3）
             const stockMap = window.TanaCalc.buildStockMap(await dbGetAll('stock_transactions'));
-            const overflow = activeProducts.find(p => Math.abs(stockMap[p.id] || 0) > window.TanaCalc.MAX_STOCK);
-            if (overflow) {
-                showToast('在庫が上限（' + window.TanaCalc.MAX_STOCK + '）を超える商品があるため、棚卸を始められません（' + overflow.name + '）', 'error');
-                return;
-            }
             const items = activeProducts.map(p => ({
                 productId: p.id,
                 productName: p.name,
@@ -1661,6 +1662,76 @@ async function startNewCount() {
     }, document.getElementById('start-count-btn'));
 }
 
+/**
+ * 進行中の棚卸で、同じ商品の数が同じ行どうしを1行にまとめて保存する（1つのトランザクション。開いた後に
+ * 棚卸が変わっていたら何もしない）。まとめた後の棚卸を返す。まとめるものが無ければそのまま返す
+ */
+async function mergeSameDuplicateCountItems(count) {
+    const dup = window.TanaCalc.findDuplicateCountItems(Array.isArray(count.items) ? count.items : []);
+    if (!dup.merged) return count;
+    const seen = JSON.stringify(count.items);
+    const updated = await runWriteTx('inventory_counts', (tx, ctx) => {
+        const store = tx.objectStore('inventory_counts');
+        const req = store.get(count.id);
+        req.onsuccess = ctx.guard(() => {
+            const current = req.result;
+            if (!current || current.status !== 'in_progress' || JSON.stringify(current.items) !== seen) {
+                ctx.result = { count: current || count, merged: false };
+                return;
+            }
+            const next = { ...current, items: dup.merged };
+            store.put(next);
+            ctx.result = { count: next, merged: true };
+        });
+    });
+    if (updated.merged) showToast('同じ商品の行を1行にまとめました（' + dup.mergedCount + ' 行）', 'info');
+    return updated.count;
+}
+
+/** 数が違う重複の行のうち、選んだ行の数で1行にする（T4。画面に出した棚卸から変わっていたら止める） */
+async function resolveDuplicateCount(productId, chosenIndex, seenItemsJson) {
+    const countId = activeCountId;
+    if (!countId) return;
+    await runExclusive('resolve-duplicate', async () => {
+        try {
+            const updated = await runWriteTx('inventory_counts', (tx, ctx) => {
+                const store = tx.objectStore('inventory_counts');
+                const req = store.get(countId);
+                req.onsuccess = ctx.guard(() => {
+                    const current = req.result;
+                    if (!current || current.status !== 'in_progress') throw new Error('この棚卸は完了または中止されています');
+                    if (JSON.stringify(current.items) !== seenItemsJson) throw new Error('棚卸の品目が変わっています。開き直してください');
+                    const next = { ...current, items: window.TanaCalc.resolveDuplicateCountItem(current.items, productId, chosenIndex) };
+                    store.put(next);
+                    ctx.result = next;
+                });
+            });
+            renderActiveCount(updated);
+        } catch (err) {
+            console.error('Failed to resolve duplicate:', err);
+            showToast(err && err.message ? err.message : '保存に失敗しました', 'error');
+            await loadInventoryTab();
+        }
+    });
+}
+
+/** 数が違う重複の組を、選ぶ欄として描く（既定は後から入れた行） */
+function renderDuplicateChooser(conflict, items) {
+    const first = items[conflict.indices[0]];
+    // data-product-id は付けない（付けると一覧のクリックの委譲が商品の詳細を開く）
+    let html = '<div class="count-dup" data-dup-product="' + esc(conflict.productId) + '">'
+        + '<p class="count-dup-title">' + esc(first.productName) + ': 同じ商品が' + conflict.indices.length + '行あります。どちらが正しい数ですか</p>';
+    conflict.indices.forEach(i => {
+        const it = items[i];
+        const label = it.status === 'counted' && typeof it.actualQuantity === 'number'
+            ? '実数: ' + num(it.actualQuantity) + ' ' + esc(it.unit) : '未カウント';
+        html += '<label class="count-dup-option"><input type="radio" name="dup-' + esc(conflict.productId) + '" value="' + i + '"'
+            + (i === conflict.defaultIndex ? ' checked' : '') + '> ' + label + '</label>';
+    });
+    html += '<button type="button" class="btn btn-primary btn-sm" data-action="resolve-duplicate">この数にする</button></div>';
+    return html;
+}
+
 function renderActiveCount(count) {
     const container = document.getElementById('active-count-section');
     if (!container) return;
@@ -1680,15 +1751,27 @@ function renderActiveCount(count) {
         + '</div>'
         + '<div class="count-items">';
 
+    // 数が違う重複の組は、普通の行の代わりに選ぶ欄を出す（選ぶまで完了できない。T4）
+    const conflicts = window.TanaCalc.findDuplicateCountItems(items).conflicts;
+    const conflictAt = new Map();
+    const inConflict = new Set();
+    conflicts.forEach(c => { conflictAt.set(c.indices[0], c); c.indices.forEach(i => inConflict.add(i)); });
+    renderedCountItemsJson = JSON.stringify(items);
+
     const photoById = new Map();
     items.forEach((item, index) => {
+        if (conflictAt.has(index)) {
+            html += renderDuplicateChooser(conflictAt.get(index), items);
+            return;
+        }
+        if (inConflict.has(index)) return;
         photoById.set(String(index), item.photo);
         html += renderCountItem(item, index);
     });
 
     html += '</div>'
         + '<div class="count-actions">'
-        + '<button type="button" class="btn btn-primary" data-action="complete-count">棚卸完了</button>'
+        + '<button type="button" class="btn btn-primary" data-action="complete-count"' + (conflicts.length ? ' disabled' : '') + '>棚卸完了</button>'
         + '<button type="button" class="btn btn-danger" data-action="cancel-count">中止</button>'
         + '</div>';
 
@@ -1727,6 +1810,8 @@ function renderCountItem(item, index) {
         + '<div class="count-item-system">理論: ' + system + ' ' + esc(item.unit) + '</div>'
         + '<div class="count-item-actual">実数: ' + actualDisplay + ' ' + esc(item.unit) + '</div>'
         + varianceHtml
+        + (window.TanaCalc.isStockOverflow(item.systemQuantity)
+            ? '<div class="count-item-overflow">在庫の記録が上限を超えています（入力の誤りの可能性）</div>' : '')
         + '</div>'
         + '</div>';
 }
@@ -2997,7 +3082,7 @@ function displayVersion() {
 
 /**
  * 描いた一覧のクリックを1か所で拾う（HTML にインラインのイベント属性を書かない）
- * - data-action: show-product / show-count-history / open-numpad / complete-count / cancel-count
+ * - data-action: show-product / show-count-history / open-numpad / complete-count / cancel-count / resolve-duplicate
  * - data-product-id: ダッシュボード・レポート・履歴の行 → 商品詳細
  */
 function initActionDelegation() {
@@ -3019,6 +3104,12 @@ function initActionDelegation() {
                 case 'complete-count':
                     completeCount();
                     return;
+                case 'resolve-duplicate': {
+                    const box = actionEl.closest('.count-dup');
+                    const checked = box ? box.querySelector('input[type="radio"]:checked') : null;
+                    if (box && checked) resolveDuplicateCount(box.dataset.dupProduct, Number(checked.value), renderedCountItemsJson);
+                    return;
+                }
                 case 'cancel-count':
                     cancelCount();
                     return;

@@ -219,3 +219,8 @@
 - 原因: 書く側に「style 属性を使わない」決まりが無く、E2E も CSP の違反を一部の画面（SEC-003）でしか見ていなかった
 - 発見箇所: index.html の6か所・renderActiveCount の進み具合・md-to-html.py の HTML_TEMPLATE・notify.html（第3回 共通3）
 - 予防: CSP は `style-src 'self'`。見た目はクラス（style.css・docs.css・notify.css）で、JS からは CSSOM（`el.style.x = …`）で変える。全 E2E が `watchCsp` で違反を集め、1件でもあれば落とす。CSP-001 が配信する HTML と script.js に style 属性・<style> が無いことを文字列で見る。書き換えの前後は `tools/visual_snapshots.js`・`tools/visual_diff.js` で画素を比べる（今回は 56 枚すべて差なし）。テストの側で `<style>` を差し込む（`addStyleTag`）のも違反になるので、構築したスタイルシート（`adoptedStyleSheets`）で入れる
+### P37: 古い版で入った記録を、今の版の規則が「直す手段ごと」止めてしまう
+- 症状: 在庫が上限（±999,999,000）を超えた商品が1つでもあると棚卸を始められず、同じ商品が2行ある古い進行中の棚卸は完了できない。どちらも利用者が画面で直す手段が無かった
+- 原因: 上限・重複の検査を「新しく作らせない」ためだけに書き、すでに入っている記録を直す道（棚卸の数え直し・行の選択）を残していなかった。取り込みの検証も同じ規則で止めるので、直した後のバックアップも戻せなくなる
+- 発見箇所: startNewCount・validateCountCompletion・validateImportData（第3回 T3・T4。依頼者の決定）
+- 予防: 規則を厳しくするときは「すでに規則を破っている記録をどう直すか」を一緒に決める。直す操作だけを例外として許し（`isOverflowCorrection`・`findDuplicateCountItems`）、画面とインポートで同じ関数を使う。直した後に書き出し→取り込みで戻ることを E2E（OVF-001）で見る

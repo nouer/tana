@@ -770,7 +770,8 @@ FUNCTION applyCountCompletion(count, transactions, autoFill)
     completed = { ...count, items, status: 'completed', completedAt: now }
     // 書く前に、インポートと同じ規則で確かめる。通らなければ中止（何も書かない）
     problem = validateCountCompletion(completed, adjustments)
-        // 同じ productId の品目が2つある / |systemQuantity| > MAX_STOCK /
+        // 同じ productId の品目が2つある / |systemQuantity| > MAX_STOCK なのに数えた実数（0〜999999）が無い /
+        // 調整の数量が種別の上限を超え、上限超えの在庫を直す調整（isOverflowCorrection）でもない /
         // COUNT_SCHEMA・TRANSACTION_SCHEMA に合わない
     IF problem THEN 中止（problem をトーストに出す）
     adjustments を txStore.add
@@ -778,7 +779,21 @@ FUNCTION applyCountCompletion(count, transactions, autoFill)
 END FUNCTION
 ```
 
-在庫は ±`MAX_STOCK`（999999000）までに抑える。入出庫の記録は書き込みと同じトランザクションで在庫を読み直して確かめ、インポートは既存の取引と合わせた商品ごとの在庫を `findStockOverflow` で確かめて（同じ id の取引で商品が変わるときは、移動元の商品の在庫も確かめる）、超えれば全体を取り消す。棚卸の開始でも止める。そのため調整の数量は ±(`MAX_STOCK` + 999999) に、数えずに完了した品目の実数は ±`MAX_STOCK` に収まり、どちらもインポートで受け付ける範囲である。
+在庫は ±`MAX_STOCK`（999999000）までに抑える。入出庫の記録は書き込みと同じトランザクションで在庫を読み直して確かめ、インポートは既存の取引と合わせた商品ごとの在庫を `findStockOverflow` で確かめて（同じ id の取引で商品が変わるときは、移動元の商品の在庫も確かめる）、超えれば全体を取り消す。そのため調整の数量は ±(`MAX_STOCK` + 999999) に、数えずに完了した品目の実数は ±`MAX_STOCK` に収まり、どちらもインポートで受け付ける範囲である。
+
+古い版で入った記録で在庫がすでに ±`MAX_STOCK` を超えている商品は、棚卸で直す（T3）。棚卸は始められ、その品目は数えた実数（0〜999999）を入れたときだけ完了できる（今の在庫で埋めると上限を超えたまま残るので止める）。このときだけ、品目の `systemQuantity` と調整の数量が上限を超えてよい。
+
+```
+isStockOverflow(stock) = |stock| > MAX_STOCK
+isOverflowCorrection(tx, item) =
+    tx.transactionType === 'adjust' かつ item.productId === tx.productId
+    かつ isStockOverflow(item.systemQuantity) かつ item が数えた実数（counted・0〜999999）を持つ
+    かつ tx.quantity === item.actualQuantity - item.systemQuantity     // 結果の在庫は数えた実数＝範囲内
+```
+
+インポートも同じ規則で通す。`TRANSACTION_SCHEMA.quantity` と `COUNT_ITEM_SCHEMA.systemQuantity` の範囲は安全な整数にし、種別ごとの上限（`quantityLimit`）は `validateImportData` で見る。上限を超える調整は、`countId` がファイルの完了した棚卸を指し、その品目と `isOverflowCorrection` が成り立つときだけ受け付ける（そのため棚卸を取引より先に検証する）。完了した棚卸で、上限を超えた品目の実数が 0〜999999 でなければ拒否する。取り込み後の商品ごとの在庫が ±`MAX_STOCK` に収まることは、これまでどおり `findStockOverflow` で確かめる（直す調整を外したファイルは拒否される）。
+
+同じ商品が2行ある古い進行中の棚卸（T4）は `findDuplicateCountItems(items)` で調べる。数（`status` と `actualQuantity`）が同じ行は最初の位置の1行にまとめ（足し合わせない）、違う行の組は `conflicts`（位置と、既定にする後ろの行）として返す。`resolveDuplicateCountItem(items, productId, index)` は選んだ行の数で最初の位置の1行にした新しい配列を返す。
 
 調整の数量は完了時点の在庫との差なので、取引の日付も完了した日にする。棚卸の日の控えは `notes` と `countId`。
 トランザクションの中で中止したときは、調整取引も完了の記録も書かれない。
