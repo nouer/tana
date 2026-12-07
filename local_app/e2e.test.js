@@ -1772,7 +1772,7 @@ describeE2E('Tana E2E Tests', () => {
             expect(text).not.toMatch(/undefined/);
             // Check that minStock values exist as numbers in the table
             const minStockValues = await page.$$eval('#stock-report-table .report-table tbody tr', rows =>
-                rows.map(r => r.cells[4] ? r.cells[4].textContent.trim() : '')
+                rows.map(r => r.cells[5] ? r.cells[5].textContent.trim() : '')
             );
             expect(minStockValues.length).toBeGreaterThan(0);
             minStockValues.forEach(v => {

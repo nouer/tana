@@ -2212,13 +2212,8 @@ async function loadStockReport() {
     } else if (sortValue === 'stock-desc') {
         reportData.sort((a, b) => b.currentStock - a.currentStock);
     } else if (sortValue === 'value') {
-        const txByProduct = new Map();
-        transactions.forEach(tx => {
-            if (!txByProduct.has(tx.productId)) txByProduct.set(tx.productId, []);
-            txByProduct.get(tx.productId).push(tx);
-        });
-        const valueOf = new Map(reportData.map(r => [r.productId, TanaCalc.calculateStockValue(txByProduct.get(r.productId) || [])]));
-        reportData.sort((a, b) => valueOf.get(b.productId) - valueOf.get(a.productId));
+        // 在庫金額の列に出す値（buildStockSummaryReport の stockValue）と同じ値で並べる
+        reportData.sort((a, b) => b.stockValue - a.stockValue);
     }
 
     const containerEl = document.getElementById('stock-report-table');
@@ -2229,10 +2224,11 @@ async function loadStockReport() {
         return;
     }
 
-    let html = '<table class="report-table">'
+    // 列が多くスマホ幅に収まらないので、表は枠（report-table-wrap）の中で横に動かす（ページは横にずらさない）
+    let html = '<div class="report-table-wrap"><table class="report-table">'
         + '<thead><tr>'
         + '<th>商品コード</th><th>商品名</th><th>カテゴリ</th>'
-        + '<th>現在庫</th><th>最低在庫</th><th>状態</th>'
+        + '<th>現在庫</th><th class="amount-cell">在庫金額</th><th>最低在庫</th><th>状態</th>'
         + '</tr></thead><tbody>';
 
     const STATUS_VIEW = { zero: '欠品', low: '不足', normal: '正常' };
@@ -2243,12 +2239,13 @@ async function loadStockReport() {
             + '<td>' + esc(row.productName || '') + '</td>'
             + '<td>' + esc(TanaCalc.getCategoryLabel(row.category)) + '</td>'
             + '<td>' + num(row.currentStock) + ' ' + esc(row.unit || '') + '</td>'
+            + '<td class="amount-cell">' + esc(TanaCalc.formatStockValue(row)) + '</td>'
             + '<td>' + num(row.minStock) + '</td>'
             + '<td><span class="status-' + status + '">' + STATUS_VIEW[status] + '</span></td>'
             + '</tr>';
     });
 
-    html += '</tbody></table>';
+    html += '</tbody></table></div>';
     containerEl.innerHTML = html;
 }
 

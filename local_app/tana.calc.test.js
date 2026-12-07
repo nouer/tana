@@ -783,7 +783,9 @@ describe('レポート', () => {
             currentStock: 10,
             minStock: 5,
             unit: '個',
-            status: 'normal'
+            status: 'normal',
+            stockValue: 0,
+            hasUnitCost: false
         });
         expect(result[1]).toEqual({
             productId: 'P2',
@@ -793,7 +795,9 @@ describe('レポート', () => {
             currentStock: 5,
             minStock: 3,
             unit: '本',
-            status: 'normal'
+            status: 'normal',
+            stockValue: 0,
+            hasUnitCost: false
         });
     });
 
@@ -1826,5 +1830,68 @@ describe('重複行の古い棚卸をまとめる（T4）', () => {
         expect(() => TanaCalc.resolveDuplicateCountItem(diff, 'a', 1)).toThrow();
         // 元の配列は変えない
         expect(diff.length).toBe(3);
+    });
+});
+
+// ============================================================
+// 在庫一覧レポートの在庫金額の列
+// ============================================================
+describe('在庫一覧レポートの在庫金額の列', () => {
+    const rx = (productId, quantity, unitCost, o) => ({ productId, transactionType: 'receive', quantity, ...(unitCost === undefined ? {} : { unitCost }), ...o });
+    const out = (productId, quantity, type) => ({ productId, transactionType: type || 'use', quantity: -quantity });
+
+    test('UT-SVL-001: buildStockSummaryReport の在庫金額は、その商品の取引だけで calculateStockValue と同じ値', () => {
+        const products = [{ id: 'A', name: 'a' }, { id: 'B', name: 'b' }, { id: 'C', name: 'c' }];
+        const tx = [
+            rx('A', 10, 100), rx('A', 10, 200), out('A', 5),
+            rx('B', 3, 0.1),
+            rx('C', 1, 999),
+            { productId: 'X', transactionType: 'receive', quantity: 100, unitCost: 1 }, // 一覧に無い商品の取引は混ざらない
+        ];
+        const rows = TanaCalc.buildStockSummaryReport(products, tx);
+        expect(rows.map(r => r.stockValue)).toEqual([2250, 0.3, 999]);
+        rows.forEach(r => {
+            expect(r.stockValue).toBe(TanaCalc.calculateStockValue(tx.filter(t => t.productId === r.productId)));
+        });
+    });
+
+    test('UT-SVL-002: hasUnitCost は、数量が正の入庫に仕入単価（0 を含む数）が1件でもあれば true', () => {
+        const rows = TanaCalc.buildStockSummaryReport(
+            [{ id: 'A' }, { id: 'B' }, { id: 'C' }, { id: 'D' }, { id: 'E' }],
+            [
+                rx('A', 5, 0),                                      // 単価 0 は入れた単価
+                rx('B', 5), rx('B', 5, null),                         // 空欄（null）・無し
+                rx('C', 5), rx('C', 5, 10),                          // 一部だけ単価あり
+                { productId: 'D', transactionType: 'adjust', quantity: 5, unitCost: 10 }, // 入庫でない
+                rx('E', 5, NaN),                                     // 数でない
+            ]);
+        expect(rows.map(r => r.hasUnitCost)).toEqual([true, false, true, false, false]);
+    });
+
+    test('UT-SVL-003: formatStockValue は金額を3桁区切り＋「 円」で、小数は丸めずに出す', () => {
+        const f = (currentStock, stockValue, hasUnitCost = true) => TanaCalc.formatStockValue({ currentStock, stockValue, hasUnitCost });
+        expect(f(1, 1234567)).toBe('1,234,567 円');
+        expect(f(3, 1234.5)).toBe('1,234.5 円');
+        expect(f(3, 0.3)).toBe('0.3 円');
+        expect(f(2, 2e-7)).toBe('0.0000002 円');
+        expect(f(999999, 999998999000001)).toBe('999,998,999,000,001 円');
+        // 単価 0 で入れた商品は 0 円（単価なしと分ける）
+        expect(f(5, 0, true)).toBe('0 円');
+    });
+
+    test('UT-SVL-004: 在庫が 0・マイナスなら 0 円（マイナスの金額を出さない）、在庫があって単価が無ければ「単価なし」', () => {
+        const f = (currentStock, stockValue, hasUnitCost) => TanaCalc.formatStockValue({ currentStock, stockValue, hasUnitCost });
+        expect(f(0, 0, true)).toBe('0 円');
+        expect(f(-3, 0, true)).toBe('0 円');
+        expect(f(-3, 0, false)).toBe('0 円');
+        expect(f(0, 0, false)).toBe('0 円');
+        expect(f(5, 0, false)).toBe('単価なし');
+        expect(TanaCalc.STOCK_VALUE_NO_COST_LABEL).toBe('単価なし');
+        // 実際の取引から作った行でも同じ
+        const rows = TanaCalc.buildStockSummaryReport([{ id: 'M' }, { id: 'N' }], [
+            rx('M', 2, 100), out('M', 5, 'sell'),
+            rx('N', 4),
+        ]);
+        expect(rows.map(r => [r.currentStock, TanaCalc.formatStockValue(r)])).toEqual([[-3, '0 円'], [4, '単価なし']]);
     });
 });

@@ -1455,7 +1455,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.waitForFunction(ids => ids.every(id => !!document.querySelector(`#stock-report-table tr[data-product-id="${id}"]`)), { polling: 100 }, ids);
         out.report = await page.$$eval('#stock-report-table tbody tr', rows => Object.fromEntries(rows.map(r => {
             const tds = r.querySelectorAll('td');
-            return [r.dataset.productId, { minStock: tds[4].textContent, status: tds[5].textContent }];
+            return [r.dataset.productId, { minStock: tds[5].textContent, status: tds[6].textContent }];
         })));
 
         await clickTab('products');
@@ -2295,5 +2295,115 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect(toast.top).toBeGreaterThanOrEqual(toast.bannerBottom);
         const withToast = await hits();
         expect([withToast.title, withToast.manual, withToast.update]).toEqual(['ok', 'ok', 'ok']);
+    });
+
+    test('SVL-001: 在庫一覧の在庫金額の列（DB から計算した値・並べ替えと一致・マイナスと単価なし・スマホ幅・印刷）', async () => {
+        const TanaCalc = require('./tana.calc.js');
+        await openFreshPage({ empty: true });
+        await dbPut('products', [
+            P({ id: 's1', productCode: 'S-1', name: 'A整数の加重平均' }),
+            P({ id: 's2', productCode: 'S-2', name: 'B小数の単価' }),
+            P({ id: 's3', productCode: 'S-3', name: 'C大きい金額' }),
+            P({ id: 's4', productCode: 'S-4', name: 'D在庫マイナス' }),
+            P({ id: 's5', productCode: 'S-5', name: 'E単価なし' }),
+            P({ id: 's6', productCode: 'S-6', name: 'F単価0' }),
+        ]);
+        await dbPut('stock_transactions', [
+            T({ id: 'x1', productId: 's1', quantity: 10, unitCost: 100 }),
+            T({ id: 'x2', productId: 's1', quantity: 10, unitCost: 200 }),
+            T({ id: 'x3', productId: 's1', transactionType: 'use', quantity: -5 }),
+            T({ id: 'x4', productId: 's2', quantity: 3, unitCost: 0.1 }),
+            T({ id: 'x5', productId: 's3', quantity: 1000, unitCost: 1234.5 }),
+            T({ id: 'x6', productId: 's4', quantity: 2, unitCost: 100 }),
+            T({ id: 'x7', productId: 's4', transactionType: 'sell', quantity: -5 }),
+            T({ id: 'x8', productId: 's5', quantity: 4, unitCost: null }),
+            T({ id: 'x9', productId: 's6', quantity: 5, unitCost: 0 }),
+        ]);
+        await reload();
+
+        /** 在庫一覧の表を { 商品id: 在庫金額の欄の文字 } と、上からの商品名の並びで読む（列は見出しの文字で探す） */
+        const readReport = async (sort) => {
+            await clickTab('reports');
+            await clickSubTab('reports', 'report-stock');
+            await page.select('#stock-report-sort', sort);
+            await waitIdle();
+            await page.waitForFunction(() => document.querySelectorAll('#stock-report-table tbody tr').length === 6, { polling: 100 });
+            return page.evaluate(() => {
+                const heads = [...document.querySelectorAll('#stock-report-table thead th')].map(th => th.textContent.trim());
+                const col = heads.indexOf('在庫金額');
+                const rows = [...document.querySelectorAll('#stock-report-table tbody tr')];
+                return {
+                    heads,
+                    names: rows.map(tr => tr.children[1].textContent),
+                    ids: rows.map(tr => tr.dataset.productId),
+                    value: col < 0 ? {} : Object.fromEntries(rows.map(tr => [tr.dataset.productId, tr.children[col].textContent])),
+                };
+            });
+        };
+
+        // 見出しがあり、在庫数の隣に出る
+        const byName = await readReport('name');
+        expect(byName.heads.indexOf('在庫金額')).toBe(byName.heads.indexOf('現在庫') + 1);
+
+        // 表示は DB の取引から calculateStockValue で求めた値と一致する（3桁区切り・小数は丸めない・「 円」）
+        const txs = await dbAll('stock_transactions');
+        const dbValue = Object.fromEntries(['s1', 's2', 's3', 's4', 's5', 's6']
+            .map(id => [id, TanaCalc.calculateStockValue(txs.filter(t => t.productId === id))]));
+        expect(dbValue).toEqual({ s1: 2250, s2: 0.3, s3: 1234500, s4: 0, s5: 0, s6: 0 });
+        const expectedText = { s1: '2,250 円', s2: '0.3 円', s3: '1,234,500 円', s4: '0 円', s5: '単価なし', s6: '0 円' };
+        expect(byName.value).toEqual(expectedText);
+        ['s1', 's2', 's3', 's6'].forEach(id => {
+            expect(byName.value[id]).toBe(TanaCalc.formatAmount(dbValue[id]) + ' 円');
+        });
+
+        // 在庫金額順は、表に出た金額の大きい順（同じ金額は元の並び）
+        const byValue = await readReport('value');
+        expect(byValue.ids).toEqual(['s3', 's1', 's2', 's4', 's5', 's6']);
+        expect(byValue.value).toEqual(expectedText);
+        const shown = byValue.ids.map(id => dbValue[id]);
+        shown.forEach((v, i) => { if (i > 0) expect(v).toBeLessThanOrEqual(shown[i - 1]); });
+
+        // スマホ幅: ページが横にずれず、表は枠の中で横に動かせる。金額は1行のまま
+        const layout = () => page.evaluate(() => {
+            const wrap = document.querySelector('#stock-report-table .report-table-wrap');
+            const heads = [...document.querySelectorAll('#stock-report-table thead th')];
+            const col = heads.findIndex(th => th.textContent.trim() === '在庫金額');
+            const cells = [...document.querySelectorAll('#stock-report-table tbody tr')].map(tr => tr.children[col]);
+            const lineHeight = parseFloat(getComputedStyle(cells[0]).lineHeight) || 20;
+            return {
+                pageOverflow: document.scrollingElement.scrollWidth - document.scrollingElement.clientWidth,
+                wrapScrolls: !!wrap && getComputedStyle(wrap).overflowX === 'auto',
+                tableInsideWrap: !!wrap && wrap.scrollWidth >= wrap.querySelector('table').getBoundingClientRect().width - 1,
+                headVisible: col >= 0 && getComputedStyle(heads[col]).display !== 'none' && heads[col].getBoundingClientRect().width > 0,
+                cellsVisible: cells.every(td => getComputedStyle(td).display !== 'none' && td.getBoundingClientRect().width > 0),
+                oneLine: cells.every(td => {
+                    const range = document.createRange();
+                    range.selectNodeContents(td);
+                    return range.getClientRects().length === 1 && range.getBoundingClientRect().height < lineHeight * 1.5;
+                }),
+                rightAligned: cells.every(td => getComputedStyle(td).textAlign === 'right'),
+                tableRight: Math.round(wrap ? wrap.querySelector('table').getBoundingClientRect().right : 0),
+                pageWidth: document.documentElement.clientWidth,
+            };
+        });
+        await page.setViewport({ width: 375, height: 800 });
+        await waitIdle();
+        const narrow = await layout();
+        expect(narrow).toMatchObject({ pageOverflow: 0, wrapScrolls: true, tableInsideWrap: true, headVisible: true, cellsVisible: true, oneLine: true, rightAligned: true });
+
+        // 印刷: 列が消えず、表が紙の幅に収まり、金額は1行のまま（375 と 1280 の両方）
+        for (const width of [375, 1280]) {
+            await page.setViewport({ width, height: 800 });
+            await page.emulateMediaType('print');
+            const printed = await layout();
+            // 刷られるのは開いているレポートのタブだけ（ダッシュボードではない）
+            expect(await page.evaluate(() => ['dashboard', 'reports'].map(t => getComputedStyle(document.getElementById('tab-' + t)).display)))
+                .toEqual(['none', 'block']);
+            expect({ width, ...printed }).toMatchObject({ width, headVisible: true, cellsVisible: true, oneLine: true, rightAligned: true });
+            expect(printed.tableRight).toBeLessThanOrEqual(printed.pageWidth);
+            await page.pdf({ format: 'A4' });
+            await page.emulateMediaType(null);
+        }
+        expect(pageErrors).toEqual([]);
     });
 });

@@ -1624,10 +1624,12 @@ function filterByCategory(products, category) {
 function buildStockSummaryReport(products, transactions, threshold) {
     if (!Array.isArray(products)) return [];
     var stockMap = buildStockMap(transactions);
+    var txByProduct = groupTransactionsByProduct(transactions);
     return products.map(function (p) {
         var currentStock = stockMap[p.id] !== undefined ? stockMap[p.id] : 0;
         var minStock = resolveMinStock(p, threshold);
         var status = getStockStatus(currentStock, minStock);
+        var productTx = txByProduct[p.id] || [];
         return {
             productId: p.id,
             productName: p.name,
@@ -1636,9 +1638,53 @@ function buildStockSummaryReport(products, transactions, threshold) {
             currentStock: currentStock,
             minStock: minStock,
             unit: p.unit || '',
-            status: status === 'out' ? 'zero' : status
+            status: status === 'out' ? 'zero' : status,
+            // 在庫金額の列と在庫金額順の並べ替えは、この同じ値を使う（表示と並びを食い違わせない）
+            stockValue: calculateStockValue(productTx),
+            hasUnitCost: hasReceiveUnitCost(productTx)
         };
     });
+}
+
+/** 取引を商品 id ごとに分ける（プロトタイプを持たない辞書） */
+function groupTransactionsByProduct(transactions) {
+    var grouped = Object.create(null);
+    if (!Array.isArray(transactions)) return grouped;
+    transactions.forEach(function (tx) {
+        if (!tx || typeof tx.productId !== 'string') return;
+        (grouped[tx.productId] = grouped[tx.productId] || []).push(tx);
+    });
+    return grouped;
+}
+
+/**
+ * 仕入単価の入った入庫（数量が正）が1件でもあるか。単価 0 も「入れた単価」として数える（空欄の null とは分ける）
+ * @param {Array} transactions - 1商品の取引
+ * @returns {boolean}
+ */
+function hasReceiveUnitCost(transactions) {
+    if (!Array.isArray(transactions)) return false;
+    return transactions.some(function (tx) {
+        return !!tx && tx.transactionType === 'receive' && quantityOf(tx) > 0
+            && typeof tx.unitCost === 'number' && Number.isFinite(tx.unitCost);
+    });
+}
+
+/** 在庫があるのに仕入単価が1件も無い商品の、在庫金額の欄の文字 */
+var STOCK_VALUE_NO_COST_LABEL = '単価なし';
+
+/**
+ * 在庫一覧レポートの在庫金額の欄の文字。金額は formatAmount（3桁区切り・小数は丸めない）＋「 円」。
+ * 在庫が 0 以下なら 0 円（マイナスの金額は出さない）。在庫があって単価が1件も無ければ「単価なし」
+ * @param {{currentStock: number, stockValue: number, hasUnitCost: boolean}} row - buildStockSummaryReport の行
+ * @returns {string}
+ */
+function formatStockValue(row) {
+    var r = row || {};
+    var stock = Number(r.currentStock);
+    if (!(stock > 0)) return '0 円';
+    if (!r.hasUnitCost) return STOCK_VALUE_NO_COST_LABEL;
+    return formatAmount(r.stockValue) + ' 円';
 }
 
 /**
@@ -1835,6 +1881,9 @@ var TanaCalcExports = {
     sortProducts: sortProducts,
     filterByCategory: filterByCategory,
     buildStockSummaryReport: buildStockSummaryReport,
+    hasReceiveUnitCost: hasReceiveUnitCost,
+    formatStockValue: formatStockValue,
+    STOCK_VALUE_NO_COST_LABEL: STOCK_VALUE_NO_COST_LABEL,
     buildTransactionReport: buildTransactionReport,
     buildExpiryReport: buildExpiryReport,
     buildVarianceReport: buildVarianceReport,

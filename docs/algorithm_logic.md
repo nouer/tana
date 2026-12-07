@@ -1923,9 +1923,11 @@ END FUNCTION
 - `transactions`: Array — 全取引履歴配列
 
 **出力**:
-- `Array<{productId, productName, productCode, category, currentStock, minStock, unit, status}>`
+- `Array<{productId, productName, productCode, category, currentStock, minStock, unit, status, stockValue, hasUnitCost}>`
   - `status`: `'zero'`（在庫0以下）、`'low'`（在庫が最低在庫数より少ない）、`'normal'`
   - `minStock` は `resolveMinStock` で決めた値（商品に無ければ閾値）
+  - `stockValue`: その商品の取引だけで求めた `calculateStockValue`（1.3）。在庫金額の列の表示と在庫金額順の並べ替えは、どちらもこの値を使う
+  - `hasUnitCost`: `hasReceiveUnitCost`（9.1.1）。在庫金額の列で「単価なし」を出すかの判断に使う
 
 **アルゴリズム**:
 ```
@@ -1936,6 +1938,8 @@ FUNCTION buildStockSummaryReport(products, transactions, threshold)
 
     // transactions から stockMap を内部構築（1.1 の buildStockMap。符号つきの合計）
     stockMap = buildStockMap(transactions)
+    // 取引を商品 id ごとに分ける（productId が文字列でない取引は捨てる）
+    txByProduct = groupTransactionsByProduct(transactions)
 
     RETURN products.map:
         currentStock = stockMap[product.id] が存在すれば その値、なければ 0
@@ -1950,6 +1954,8 @@ FUNCTION buildStockSummaryReport(products, transactions, threshold)
         unit:         product.unit OR ''
         status:       getStockStatus(currentStock, minStock) の 'out' を 'zero' と読み替える
                       （0 以下は 'zero'、currentStock < minStock なら 'low'、それ以外 'normal'）
+        stockValue:   calculateStockValue(txByProduct[product.id] OR [])
+        hasUnitCost:  hasReceiveUnitCost(txByProduct[product.id] OR [])
 END FUNCTION
 ```
 
@@ -1969,9 +1975,40 @@ END FUNCTION
     "currentStock": 15,
     "minStock": 5,
     "unit": "本",
-    "status": "normal"
+    "status": "normal",
+    "stockValue": 0,
+    "hasUnitCost": false
 }]
 ```
+
+#### 9.1.1 在庫金額の列の文字 (`hasReceiveUnitCost`・`formatStockValue`)
+
+`hasReceiveUnitCost(transactions)` は、数量が正の入庫に仕入単価が1件でも入っていれば true を返す。単価 0 は入れた単価として数え、空欄（`null`）・未設定・数でない値は数えない。
+
+`formatStockValue(row)` は、`buildStockSummaryReport` の行から在庫金額の欄の文字を作る。
+
+```
+FUNCTION formatStockValue(row)
+    IF NOT (row.currentStock > 0) THEN
+        RETURN '0 円'                       // 在庫 0・マイナスは 0 円。マイナスの金額は出さない
+    END IF
+    IF NOT row.hasUnitCost THEN
+        RETURN STOCK_VALUE_NO_COST_LABEL    // '単価なし'
+    END IF
+    RETURN formatAmount(row.stockValue) + ' 円'   // 3桁区切り・小数は丸めない（5.5）
+END FUNCTION
+```
+
+| 行の状態 | 表示 | 並べ替えに使う値 |
+|---------|------|----------------|
+| 在庫 1200・加重平均単価 980 | `1,176,000 円` | 1176000 |
+| 在庫 3・単価 0.1 | `0.3 円` | 0.3 |
+| 在庫 -3（マイナス） | `0 円` | 0 |
+| 在庫 4・単価を入れた入庫が無い | `単価なし` | 0 |
+| 在庫 5・単価 0 で入庫 | `0 円` | 0 |
+
+「単価なし」の商品は金額 0 として在庫金額順の下のほうに並ぶ。同じ金額どうしは元の並び（商品の保存順）のまま。
+単価を入れた入庫と入れなかった入庫が混ざる商品は、入れなかった入庫を単価 0 として加重平均に含める（1.3 のエッジケースと同じ）。この場合は「単価なし」ではなく金額を出す。
 
 ---
 
@@ -2390,13 +2427,15 @@ part2 = Math.random() → 0.7382... → "0.7382...".toString(36) → "0.q8f..." 
 | 34 | `searchProducts` | 8.1 | なし |
 | 35 | `sortProducts` | 8.2 | なし |
 | 36 | `filterByCategory` | 8.3 | なし |
-| 37 | `buildStockSummaryReport` | 9.1 | `buildStockMap`, `resolveMinStock`, `getStockStatus` |
+| 37 | `buildStockSummaryReport` | 9.1 | `buildStockMap`, `resolveMinStock`, `getStockStatus`, `calculateStockValue`, `hasReceiveUnitCost`, `groupTransactionsByProduct`（非公開） |
+| 37a | `hasReceiveUnitCost` | 9.1.1 | `quantityOf` |
+| 37b | `formatStockValue` | 9.1.1 | `formatAmount` |
 | 38 | `buildTransactionReport` | 9.2 | なし |
 | 39 | `buildExpiryReport` | 9.3 | `buildLotBalanceMap`, `resolveExpiryAlertDays`, `getExpiryStatus`, `daysUntilExpiry` |
 | 40 | `buildVarianceReport` | 9.4 | `generateVarianceReport` → `calculateVariance` |
 | 41 | `getCategoryLabel` | - | なし |
 
-定数として `TRANSACTION_TYPES`・`FORM_TRANSACTION_TYPES`・`OUTGOING_TYPES`・`MAX_QUANTITY`(999999)・`MAX_AMOUNT`(999999999)・`MAX_EXPIRY_ALERT_DAYS`(3650)・`DEFAULT_EXPIRY_ALERT_DAYS`(30)・`IMPORT_MAX_FILE_BYTES`(50MB)・`IMPORT_MAX_COUNTS` もエクスポートする。
+定数として `STOCK_VALUE_NO_COST_LABEL`（'単価なし'）・`TRANSACTION_TYPES`・`FORM_TRANSACTION_TYPES`・`OUTGOING_TYPES`・`MAX_QUANTITY`(999999)・`MAX_AMOUNT`(999999999)・`MAX_EXPIRY_ALERT_DAYS`(3650)・`DEFAULT_EXPIRY_ALERT_DAYS`(30)・`IMPORT_MAX_FILE_BYTES`(50MB)・`IMPORT_MAX_COUNTS` もエクスポートする。
 
 ### script.js ユーティリティ関数
 

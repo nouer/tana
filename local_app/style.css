@@ -1557,6 +1557,13 @@ select {
     border-bottom: none;
 }
 
+/* 金額の列（在庫一覧の在庫金額）: 右に揃え、印刷で表が折り返しても金額は1行のまま */
+.report-table .amount-cell {
+    text-align: right;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
 /* --- 20. Settings --- */
 .data-actions {
     display: flex;
@@ -2489,11 +2496,13 @@ select {
         display: none !important;
     }
 
-    .tab-content:not(.active) {
+    /* 開いているタブだけを刷る。switchTab は hidden で切り替える（.active はダッシュボードに初めから付いたままで、
+       これで選ぶと、どのタブから印刷してもダッシュボードが刷られていた） */
+    .tab-content[hidden] {
         display: none !important;
     }
 
-    .tab-content.active {
+    .tab-content:not([hidden]) {
         display: block !important;
         padding: 0;
     }
