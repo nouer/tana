@@ -709,6 +709,8 @@ E2E の共通の作法:
 ブラウザはプロファイル（userDataDir）を残したまま閉じて開き直す。古い版は `scripts/prepare_old_versions.sh` の一覧（1つ前 ea90739・2つ前 eaceee8・第2回の改修の前 d4a17a5・2026-03-14 の 7281e8b）。
 「今の版→次の版」は、今の版を写して `CACHE_NAME`・`version.js`・主なファイルの中身を変えたものを次の版として配る。
 
+この E2E の前に、`scripts/test.sh` の最初の段「Service Worker の版」（`node tools/check_sw_version.js check`）が、`sw.js` の `CACHE_NAME` が配信ファイルの中身の印で終わっていること、`PRECACHE_ASSETS` がすべて印の対象に入っていることを確かめる。配信ファイルを変えて版を上げ忘れると、全テストがここで止まる（版が上がらないまま配ると、入れた端末は古い版を出し続け、この E2E が見る流れがそもそも起きない）。
+
 「新しい版に移りきった」は、版の表示（`APP_INFO.buildTime`・設定の Build）・画面が SW から受け取る主なアセット（`/`・`index.html`・`script.js`・`style.css`・`tana.calc.js`・`version.js`・`manual.html`）の中身のハッシュがすべて新しい版・キャッシュが新しい版の1つだけ・更新前に入れたデータが残る・バナーが消える、で見る。
 
 | ID | テスト内容 | 確かめること |

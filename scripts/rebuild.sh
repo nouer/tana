@@ -79,6 +79,7 @@ echo "Building test container..."
 echo "NOTE: 依存関係の再インストール（npm install）が走ると数分かかることがあります。止まって見えてもビルド中です。"
 docker compose --progress=plain build tana-test
 
+# 版（sw.js の CACHE_NAME）は配信ファイルの中身の印なので、local_app へ書く処理（アイコン・スプラッシュ）を終えてから作る
 echo "Generating version..."
 docker compose run --rm --entrypoint /bin/bash \
     -v "$(pwd)/scripts:/app/scripts" \

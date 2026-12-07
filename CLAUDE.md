@@ -53,12 +53,13 @@ tana/
 │   ├── build-docs.sh          # Markdown→HTML変換（manual, promotion）
 │   ├── generate_splash.py     # iOSスプラッシュ画像生成
 │   ├── generate-icons.sh      # SVG→PNGアイコン生成
-│   ├── generate_version.sh    # version.js 生成
+│   ├── generate_version.sh    # 版の生成（sw.js の CACHE_NAME＝配信ファイルの中身の印・version.js）
 │   ├── test.sh                # 全テストの入口（段ごとに期限・CI もこれを使う）
 │   ├── prepare_old_versions.sh # アップデートの E2E が配る過去の版を git から取り出す（test.sh の段）
 │   ├── test_isolation.sh      # test.sh を並行に2つ起こしてもプロジェクト・サブネットが重ならないかの検査（test.sh の1段目）
 │   └── md-to-html.py          # Markdown→HTMLコンバーター
 ├── tools/                     # 開発補助ツール
+│   ├── check_sw_version.js    # 配信ファイルの中身の印と sw.js の版が合うかを確かめる（test.sh の最初の段）
 │   ├── generate_sample_data.js  # サンプルデータ生成
 │   ├── take_screenshots.js    # マニュアル等の画面写真 docs/images/*.png を撮り直す（Puppeteer＋手元のChrome）
 │   ├── visual_snapshots.js    # 主要な画面を 375・1280 で撮る（見た目を変えない書き換えの前後比較用）
@@ -86,8 +87,12 @@ bash scripts/build.sh
 bash scripts/rebuild.sh
 
 # ドキュメントビルド（Markdown→HTML変換）
-# build.sh からは呼ばれない手動ステップ。docs/ のMarkdownを更新したら実行すること
+# build.sh からは呼ばれない手動ステップ。docs/ のMarkdownを更新したら実行すること（最後に版も作り直す）
 bash scripts/build-docs.sh
+
+# 配信ファイル（local_app のテスト以外）を変えたら、同じコミットで版を更新する（sw.js の CACHE_NAME は中身の印）。
+# 上げ忘れると test.sh の最初の段「Service Worker の版」で止まる。上げ忘れたまま配ると、入れた端末は古い版を出し続ける
+bash scripts/generate_version.sh
 
 # ユニットテスト
 npm test
@@ -135,7 +140,7 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 - **Precache**: インストール時に `PRECACHE_ASSETS` の全アセット（`docs.css` を含む）をキャッシュ。`notify.css` は `notify.html` と同じくネットワークだけ
 - **SKIP_WAITING**: クライアントからの `SKIP_WAITING` メッセージで `skipWaiting()` を実行。`clients.claim()` は activate イベントで実行（別ハンドラ）
 - **SPA offline fallback**: ドキュメントリクエストがキャッシュ・ネットワーク両方で失敗 → キャッシュ済み `/index.html` にフォールバック
-- **更新検知**: `generate_version.sh` が `CACHE_NAME` をバージョン+タイムスタンプで更新 → ブラウザが新 SW を検知
+- **更新検知**: `generate_version.sh` が `CACHE_NAME` をバージョン＋配信ファイルの中身の印（`tools/check_sw_version.js hash`）で更新 → ブラウザが新 SW を検知。中身が変わっていなければ何も書き換えない。`scripts/test.sh` の最初の段が印と中身の一致・`PRECACHE_ASSETS` が印の対象に入っていることを確かめる。印から外すのはテスト・`e2e.helpers.js`・`test-fixtures/`・ドットファイル・`version.js`（`.vercelignore` で配信から外すものと揃える）。配信しないファイルを local_app に足すときは、両方に足す
 
 ## コーディング規約
 
@@ -153,7 +158,7 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 
 ## コミット対象ファイル
 
-- `local_app/sw.js` と `local_app/version.js` は必ずコミットに含めること
+- 配信ファイル（local_app のテスト以外）を変えたコミットには、`bash scripts/generate_version.sh` で更新した `local_app/sw.js` と `local_app/version.js` を必ず同じコミットに含めること（別のコミットに分けると、その間のコミットを push したときに版が上がらない）
   - これらはビルド時に自動生成されるが、PWAのアップデート検出に必要
   - `sw.js` の `CACHE_NAME` が変わることでブラウザが新バージョンを検知する
   - `version.js` の `buildTime` がアプリ内のバージョン表示に使われる

@@ -46,4 +46,8 @@ for name in manual promotion usecases_showcase; do
     fi
 done
 
+# 文書の HTML・画像は配信ファイルなので、作り終えてから版（sw.js の CACHE_NAME は中身の印）を作り直す。
+# 中身が変わっていなければ version.js・sw.js はそのまま
+bash "$SCRIPT_DIR/generate_version.sh"
+
 echo "=== 完了 ==="

@@ -104,6 +104,8 @@ step() {
   echo "=== ${name}: $(( $(date +%s) - started )) 秒 ==="
 }
 
+# 配信ファイルを変えたのに sw.js の版（CACHE_NAME）を上げ忘れていないか。上げ忘れたまま配ると、入れた端末は古い版を出し続ける
+step "Service Worker の版" node tools/check_sw_version.js check
 # 同じフォルダから並行して起こしても、プロジェクト・サブネットが重ならないこと（テスト自体は走らせない）
 step "並行実行の分離" bash scripts/test_isolation.sh
 # アップデートの E2E（update.e2e.test.js）が配信する古い版を git から取り出す

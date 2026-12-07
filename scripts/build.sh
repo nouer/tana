@@ -50,6 +50,7 @@ if [ ! -d "local_app/icons/splash" ] || [ "$(find local_app/icons/splash -name '
   fi
 fi
 
+# 版（sw.js の CACHE_NAME）は配信ファイルの中身の印なので、local_app へ書く処理（アイコン・スプラッシュ）を終えてから最後に作る
 ./scripts/generate_version.sh
 echo "Building and starting containers..."
 docker compose build tana-app-public

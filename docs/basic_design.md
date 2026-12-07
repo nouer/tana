@@ -110,10 +110,11 @@ tana/
 │   ├── build-docs.sh             # ドキュメント HTML 生成
 │   ├── md-to-html.py             # MD → HTML 変換
 │   ├── generate-icons.sh         # PWA アイコン生成（SVG → PNG）
-│   └── generate_version.sh       # バージョン情報生成（version.js）
+│   └── generate_version.sh       # 版の生成（sw.js の CACHE_NAME＝中身の印・version.js）
 ├── tools/                        # 開発ツール
 │   ├── generate_sample_data.js   # サンプルデータ生成
-│   └── take_screenshots.js       # スクリーンショット撮影（Puppeteer）
+│   ├── take_screenshots.js       # スクリーンショット撮影（Puppeteer）
+│   └── check_sw_version.js       # 配信ファイルの中身の印と、sw.js の版の一致を確かめる（test.sh の最初の段）
 ├── .github/workflows/
 │   └── test.yml                  # CI（push・pull request で scripts/test.sh を実行）
 ├── nginx/
@@ -667,7 +668,7 @@ v1 の一意索引では、削除済み（`isActive=false`）の商品と同じ�
 
 **キャッシュ名の命名規則**
 
-`tana-v{バージョン}-{タイムスタンプ}` 形式（例: `tana-v1.0.0-1772705863`）。`generate_version.sh` がビルド時にタイムスタンプを含むキャッシュ名を生成する。
+`tana-v{バージョン}-{配信ファイルの中身の印}` 形式（例: `tana-v1.0.0-e8ddebbc5204`）。印は `tools/check_sw_version.js hash` が `local_app` の配信ファイル（テスト・`test-fixtures/`・ドットファイル・`version.js` を除く。`sw.js` は `CACHE_NAME` の行を除く）から作る12桁で、`generate_version.sh` が書く。中身が変われば必ず変わり、変わらなければ同じになる（`version.js` のビルド日時も書き換えない）。`scripts/test.sh` の最初の段が印と中身の一致と、`PRECACHE_ASSETS` が印の対象に入っていることを確かめ、版の上げ忘れを止める。sw.js が1バイトも変わらないまま配信を変えると、入れた端末は古い版を出し続けるためである。
 
 **バージョンアップデートフロー**
 
@@ -778,10 +779,10 @@ PWA としてインストール可能な条件:
 
 | コマンド | 説明 |
 |---------|------|
-| `bash scripts/test.sh` | 全テスト（テスト用イメージのビルド → America/Los_Angeles でのユニット → ユニット＋E2E）。段ごとに `TEST_TIMEOUT_SEC`（既定 900 秒）の期限 |
+| `bash scripts/test.sh` | 全テスト（Service Worker の版と配信ファイルの一致 → テスト用イメージのビルド → America/Los_Angeles でのユニット → ユニット＋E2E）。段ごとに `TEST_TIMEOUT_SEC`（既定 900 秒）の期限 |
 | `bash scripts/build.sh` | Docker イメージビルド＆コンテナ起動（ポート 8088） |
 | `bash scripts/rebuild.sh` | 強制リビルド（キャッシュなし） |
-| `bash scripts/generate_version.sh` | `version.js` を生成（バージョン + ビルド日時） |
+| `bash scripts/generate_version.sh` | `sw.js` の `CACHE_NAME` を配信ファイルの中身の印にし、`version.js`（バージョン + ビルド日時）を生成。中身が変わっていなければ何も書き換えない。配信ファイルを変えたら同じコミットで実行する |
 | `bash scripts/generate-icons.sh` | SVG から PNG アイコンを生成 |
 | `bash scripts/build-docs.sh` | Markdown ドキュメントを HTML に変換 |
 
