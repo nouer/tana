@@ -112,7 +112,8 @@ step "テスト用コンテナのビルド" docker compose build tana-test tana-
 # どの版で回したかをログへ残し、Dockerfile.test で指定した Chrome for Testing の版でなければ止める
 step "ブラウザの版" docker compose run --rm --no-deps tana-test bash -c \
   'v="$("$PUPPETEER_EXECUTABLE_PATH" --version)"; echo "$v"; node --version; echo "puppeteer $(node -p "require(\"puppeteer/package.json\").version")";
-   case "$v" in *" $CHROME_VERSION"*) ;; *) echo "Chrome の版が $CHROME_VERSION ではない: $v" >&2; exit 1;; esac'
+   got="$(printf "%s" "$v" | grep -oE "[0-9]+(\.[0-9]+){3}" | head -n1)";
+   if [ "$got" != "$CHROME_VERSION" ]; then echo "Chrome の版が $CHROME_VERSION ではない: $v" >&2; exit 1; fi'
 # 期限の日数はタイムゾーンでずれやすいので、UTC より西（ロサンゼルス）でもユニットを回す
 step "ユニット（America/Los_Angeles）" docker compose run --rm -e TZ=America/Los_Angeles tana-test npx jest --selectProjects unit --coverage=false
 # ユニット（tana.calc.test.js）＋ E2E（e2e.test.js・e2e.workflow.test.js・security.e2e.test.js・update.e2e.test.js）
