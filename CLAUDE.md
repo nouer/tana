@@ -95,6 +95,9 @@ npm test
 # 全テスト（ユニット・ロサンゼルス時間のユニット・E2E を段ごとの期限つきで。CI と同じ）
 bash scripts/test.sh
 
+# テストの順序をばらしても通るか（jest --randomize を seed 1・2・3 で＋利用の流れ UC1〜UC8 を1つずつ単独で）
+TEST_ORDER_SEEDS="1 2 3" bash scripts/test.sh
+
 # E2Eテスト（Docker内で実行）
 docker compose run --rm tana-test
 

@@ -6,6 +6,9 @@
 # 環境変数:
 #   TEST_TIMEOUT_SEC   1段あたりの期限（既定 900 秒）。超えたら止めて失敗にする
 #   COMPOSE_PROJECT_NAME / TANA_SUBNET / TANA_APP_IP / TANA_PORT  他の環境と衝突させないときに指定
+#   TEST_ORDER_SEEDS   空白区切りの数（例 "1 2 3"）。指定すると最後に「テストの順序」の段を足す:
+#                      利用の流れを追う e2e.workflow.test.js 以外を jest --randomize --seed=<数> で順序を変えて回し、
+#                      e2e.workflow.test.js は describe（UC1〜UC8）を1つずつ単独で回す（describe どうしが独立していること）
 cd "$(dirname "$0")/.."
 set -euo pipefail
 
@@ -114,3 +117,15 @@ step "ブラウザの版" docker compose run --rm --no-deps tana-test bash -c \
 step "ユニット（America/Los_Angeles）" docker compose run --rm -e TZ=America/Los_Angeles tana-test npx jest --selectProjects unit --coverage=false
 # ユニット（tana.calc.test.js）＋ E2E（e2e.test.js・e2e.workflow.test.js・security.e2e.test.js・update.e2e.test.js）
 step "ユニット＋E2E" docker compose run --rm tana-test npm test
+
+# テストの順序をばらしても通るか（TEST_ORDER_SEEDS を指定したときだけ）
+if [ -n "${TEST_ORDER_SEEDS:-}" ]; then
+  for seed in $TEST_ORDER_SEEDS; do
+    step "順序を変えて（seed=${seed}）" docker compose run --rm tana-test npx jest --forceExit --coverage=false --randomize --seed="$seed" \
+      local_app/tana.calc.test.js local_app/e2e.test.js local_app/security.e2e.test.js local_app/update.e2e.test.js
+  done
+  for uc in 1 2 3 4 5 6 7 8; do
+    step "利用の流れ UC${uc} を単独で" docker compose run --rm tana-test npx jest --forceExit --coverage=false \
+      local_app/e2e.workflow.test.js -t "UC${uc}:"
+  done
+fi

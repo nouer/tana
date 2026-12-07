@@ -1,6 +1,13 @@
 /**
  * e2e.workflow.test.js - Tana ユースケースワークフローE2Eテスト
  * 「さくらクリニック」がTanaを導入するストーリーとして8つのUCを検証
+ *
+ * テストの順序（第3回で明示）:
+ * - 1つの describe（UC1〜UC8）の中は、利用の流れを上から順に追う。後のテストは前のテストの結果（保存した商品・取引など）を使う。
+ *   jest の --randomize で並べ替えてはいけない（scripts/test.sh の TEST_ORDER_SEEDS もこのファイルは並べ替えない）
+ * - describe どうしは独立している。各 describe の beforeAll が clearAndReload で全データを消してから、その UC の前提データを入れる。
+ *   どの UC も単独で通る（TEST_ORDER_SEEDS を付けた scripts/test.sh が UC ごとに -t で単独に回して確かめる）
+ * docker compose run --rm tana-test で実行
  */
 const puppeteer = require('puppeteer');
 const fs = require('fs');
@@ -195,6 +202,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC1: 開業準備 — 初期セットアップ
     // =========================================================================
     describe('UC1: 開業準備 — 初期セットアップ', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         beforeAll(async () => {
             await clearAndReload();
         });
@@ -297,6 +305,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC2: 初回入荷 — 在庫の受け入れ
     // =========================================================================
     describe('UC2: 初回入荷 — 在庫の受け入れ', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         beforeAll(async () => {
             await clearAndReload();
             // 前提データ: 商品2件をDB直接投入
@@ -441,6 +450,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC3: 日常業務 — 消費と販売
     // =========================================================================
     describe('UC3: 日常業務 — 消費と販売', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         beforeAll(async () => {
             await clearAndReload();
             // 前提データ: 商品2件 + 入荷済み
@@ -571,6 +581,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC4: 期限管理 — 消費期限の確認と対応
     // =========================================================================
     describe('UC4: 期限管理 — 消費期限の確認と対応', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         beforeAll(async () => {
             await clearAndReload();
 
@@ -681,6 +692,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC5: 月次棚卸 — 在庫確認と調整
     // =========================================================================
     describe('UC5: 月次棚卸 — 在庫確認と調整', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         beforeAll(async () => {
             await clearAndReload();
 
@@ -895,6 +907,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC6: レポート活用 — 経営分析
     // =========================================================================
     describe('UC6: レポート活用 — 経営分析', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         beforeAll(async () => {
             await clearAndReload();
             await loadSampleDataViaJS();
@@ -1030,6 +1043,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC7: データ保全 — バックアップと復元
     // =========================================================================
     describe('UC7: データ保全 — バックアップと復元', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         let exportedData;
         let exportedFile;
         let productCountBefore;
@@ -1090,6 +1104,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
     // UC8: 商品管理 — 検索・編集・削除
     // =========================================================================
     describe('UC8: 商品管理 — 検索・編集・削除', () => {
+        // この describe の中は上から順に進む（前のテストの結果を使う）。データは beforeAll で消してから入れ直し、ほかの UC に頼らない
         beforeAll(async () => {
             await clearAndReload();
 

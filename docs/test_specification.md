@@ -29,11 +29,16 @@
 5. ユニット（America/Los_Angeles）: 期限の日数はタイムゾーンでずれやすいので、UTC より西でもユニットを回す
 6. ユニット＋E2E: `e2e.test.js`・`e2e.workflow.test.js`・`security.e2e.test.js`・`update.e2e.test.js`
 
+テストの順序をばらしても通るかは、`TEST_ORDER_SEEDS="1 2 3" bash scripts/test.sh` で確かめる（CI では回さない）。最後に次の段が足される。
+
+- 順序を変えて（seed=1・2・3）: `e2e.workflow.test.js` 以外（ユニット・`e2e.test.js`・`security.e2e.test.js`・`update.e2e.test.js`）を `jest --randomize --seed=<数>` で、ファイルの中のテストの順序を変えて回す
+- 利用の流れ UC1〜UC8 を単独で: `e2e.workflow.test.js` は利用の流れを順に追うので並べ替えない。代わりに describe を1つずつ `-t "UC<n>:"` で単独に回し、describe どうしが互いに頼っていないことを確かめる
+
 E2E の共通の作法:
 
 - ブラウザは `--unsafely-treat-insecure-origin-as-secure` で、テストのオリジン（http）を安全なコンテキストとして扱う。Service Worker・カメラの API が本番と同じ条件で動く
 - ページは隠しのコンテキストで開く。既定のコンテキストでは https への自動昇格で読み込みが終わらないことがある
-- テストどうしの順序に頼らない。`e2e.test.js` の各テストは、使うデータ（商品・取引・完了済みの棚卸など）を自分で用意する。`e2e.workflow.test.js` はユースケースの流れを追うので、同じ describe の中でだけ前の手順の結果を使う
+- テストどうしの順序に頼らない。`e2e.test.js`・`security.e2e.test.js`・`update.e2e.test.js` の各テストは、使うデータ（商品・取引・完了済みの棚卸など）を自分で用意する。`e2e.workflow.test.js` はユースケースの流れを追うので、同じ describe の中でだけ上から順に前の手順の結果を使い（ファイルの頭と各 describe にコメントで明示）、describe ごとに beforeAll の `clearAndReload` で全データを消して前提データを入れ直す
 - 固定の時間を待たない。読み込み・保存の終わりは `waitIdle()`（`<html data-busy>` が 0。`script.js` の `trackBusy` が数える）、画面の変化は `waitForSelector`・`waitForFunction`、保存はトーストの文言か DB の値で待つ。固定の待ちを残すのは「何も起きないこと」を確かめるときと、接続の再試行の間隔だけで、1か所ずつ理由をコメントする
 - CSP の違反は全テストで集める（`e2e.helpers.js` の `watchCsp`）。`securitypolicyviolation` を `exposeFunction` で Node へ送り（画面の移動をまたいで集まる）、コンソールの「Refused to …」も拾う。どのファイルも `afterEach` で1件でもあれば、そのテストを落とす。E2E の配信（nginx）は本番（vercel.json）と同じ CSP を返す（SEC-004）
 - 保存の確認は `waitForSuccessToast`（印より後に出た成功のトーストだけを通す）か、保存された値で行う。「何かトーストが出た」だけでは確かめない

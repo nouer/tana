@@ -31,6 +31,19 @@ describeE2E('Tana E2E Tests', () => {
     beforeEach(async () => {
         testCount++;
         console.log(`[${testCount}] ${expect.getState().currentTestName}`);
+        // 前のテストが開いたままにした画面（確認ダイアログ・オーバーレイ）を、アプリのボタンで閉じてから始める。
+        // テストは同じページを使い回すので、閉じ忘れがあると順序を変えたときに後のテストのクリックを塞ぐ
+        if (page) {
+            await page.evaluate(() => {
+                const confirm = document.getElementById('confirm-dialog');
+                if (confirm && !confirm.hidden) document.getElementById('confirm-cancel-btn').click();
+                document.querySelectorAll('.overlay:not([hidden])').forEach((o) => {
+                    const btn = o.querySelector('#numpad-cancel-btn, #close-count-history-detail, #scan-close-btn, .overlay-close-btn');
+                    if (btn) btn.click();
+                });
+            });
+            await waitIdle();
+        }
         // 前のテストのトーストを「新しいトースト」と取り違えない（T7）
         if (markToast) await markToast();
     });
@@ -997,7 +1010,14 @@ describeE2E('Tana E2E Tests', () => {
         }
 
         test('E2E-CNT-001: 新規棚卸を開始 → 商品が表示される', async () => {
+            // 進行中の棚卸があれば消してから始める（ほかのテストが始めた棚卸が残っていても、順序に頼らない）
+            await page.evaluate(async () => {
+                const active = (await dbGetAll('inventory_counts')).filter(c => c.status === 'in_progress');
+                for (const c of active) await dbDelete('inventory_counts', c.id);
+            });
             await switchToTab('inventory');
+            await waitIdle();
+            expect(await page.$eval('#start-count-btn', el => el.offsetParent !== null)).toBe(true);
 
             // 棚卸開始ボタン
             await page.click('#start-count-btn');
