@@ -1040,6 +1040,25 @@ describe('12. サンプルデータ整合性', () => {
             expect(validTypes).toContain(tx.transactionType);
         });
     });
+
+    // サンプルの入庫に仕入単価が無く、在庫一覧レポートの在庫金額が全部「単価なし」になっていた
+    test('UT-SD-007: 入庫には商品の仕入単価（costPrice）と同じ unitCost があり、在庫のある商品の在庫金額が「単価なし」にならない', () => {
+        const costOf = Object.fromEntries(sampleData.products.map(p => [p.id, p.costPrice]));
+        const receives = sampleData.stock_transactions.filter(tx => tx.transactionType === 'receive');
+        expect(receives.length).toBeGreaterThan(0);
+        receives.forEach(tx => {
+            expect(typeof costOf[tx.productId]).toBe('number');
+            expect(tx.unitCost).toBe(costOf[tx.productId]);
+        });
+        const rows = TanaCalc.buildStockSummaryReport(sampleData.products, sampleData.stock_transactions, 10);
+        const stocked = rows.filter(r => r.currentStock > 0);
+        expect(stocked.length).toBe(sampleData.products.length);
+        stocked.forEach(r => {
+            expect(TanaCalc.formatStockValue(r)).toMatch(/^[\d,.]+ 円$/);
+            expect(r.stockValue).toBeGreaterThan(0);
+        });
+        expect(TanaCalc.validateImportData(sampleData).valid).toBe(true);
+    });
 });
 
 // =============================================================================

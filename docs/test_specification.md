@@ -369,6 +369,7 @@ E2E の共通の作法:
 | UT-SD-004 | inventory_counts の items.productId が products に存在 | 棚卸データの全商品IDが商品マスタに存在 |
 | UT-SD-005 | category が "consumable" \| "retail" のみ | 全商品のcategoryが有効値のみ |
 | UT-SD-006 | transactionType が正しい値のみ | 全取引のtransactionTypeがreceive/use/sell/adjust/disposeのいずれか |
+| UT-SD-007 | 入庫の仕入単価と在庫金額 | 入庫はすべて商品の仕入単価（`costPrice`）と同じ `unitCost` を持つ。在庫一覧レポートの在庫金額が全商品で金額になり、「単価なし」にならない |
 
 ---
 

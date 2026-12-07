@@ -799,6 +799,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 |------|------|
 | ボタン | 「サンプルデータを読み込む」（`secondary-btn`） |
 | データソース | `sample_data.json`（fetch API で取得） |
+| 入庫の仕入単価 | 入庫には商品の仕入単価（`costPrice`）と同じ `unitCost` を入れてある。在庫一覧レポートの在庫金額は、サンプルでも全商品が金額で出る（生成元の `tools/generate_sample_data.js` も同じ） |
 | 取得 | `fetch('sample_data.json', { cache: 'no-store' })` |
 | 検証 | `validateImportData` を通す。通らなければ「サンプルデータの読み込みに失敗しました」 |
 | 確認 | 「サンプルデータをインポートします。既存データとマージされ、重複するIDは自動的にスキップされます。」 |

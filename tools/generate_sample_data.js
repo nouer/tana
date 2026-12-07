@@ -329,6 +329,8 @@ function generateTransactions() {
             productId: prod.id,
             transactionType: 'receive',
             quantity: prod.category === 'consumable' ? randInt(20, 50) : randInt(5, 20),
+            // 仕入単価（在庫一覧レポートの在庫金額に使う）。商品の仕入単価に合わせる
+            unitCost: prod.costPrice,
             date: isoDate(d),
             lotNumber: prod.trackExpiry ? `LOT-${String.fromCharCode(65 + txIndex % 26)}${now.getFullYear()}` : '',
             expiryDate: prod.trackExpiry ? isoDate(new Date(now.getTime() + randInt(180, 720) * 86400000)) : '',
@@ -354,6 +356,7 @@ function generateTransactions() {
             productId: prod.id,
             transactionType: type,
             quantity: qty,
+            ...(type === 'receive' ? { unitCost: prod.costPrice } : {}),
             date: isoDate(d),
             lotNumber: (prod.trackExpiry && type === 'receive') ? `LOT-${String.fromCharCode(65 + (txIndex + i) % 26)}${now.getFullYear()}` : '',
             expiryDate: (prod.trackExpiry && type === 'receive') ? isoDate(new Date(now.getTime() + randInt(180, 720) * 86400000)) : '',

@@ -72,11 +72,7 @@ async function shot(page, names, opts = {}) {
     if (targets.length === 0) return;
     await sleep(400);
     await assertNoOverlay(page, opts.overlay ? [opts.overlay] : []);
-    // 撮影の邪魔になる一時表示（トースト・お知らせ）を消す
-    await page.evaluate(() => {
-        const toast = document.getElementById('toast');
-        if (toast) toast.style.display = 'none';
-    });
+    await hideToast(page);
     const zoom = await page.evaluate(() => window.devicePixelRatio);
     if (zoom !== 1) throw new Error(`画面が拡大されています（devicePixelRatio=${zoom}）`);
     for (const name of targets) {
@@ -85,7 +81,20 @@ async function shot(page, names, opts = {}) {
     }
 }
 
+/**
+ * 撮影の邪魔になる一時表示（トースト・お知らせ）を消す。
+ * 初回起動の「サンプルデータを読み込みました」はタブの並びの右側（棚卸・レポート・設定）に重なるので、
+ * タブを押す前にも消す（ONLY で前の写真を飛ばすと、shot() を通らないまま押すことになる）
+ */
+async function hideToast(page) {
+    await page.evaluate(() => {
+        const toast = document.getElementById('toast');
+        if (toast) toast.style.display = 'none';
+    });
+}
+
 async function switchTab(page, tabName) {
+    await hideToast(page);
     await page.click(`button.tab-btn[data-tab="${tabName}"]`);
     await page.waitForSelector(`#tab-${tabName}:not([hidden])`, { timeout: 5000 });
     await sleep(500);
@@ -93,6 +102,7 @@ async function switchTab(page, tabName) {
 }
 
 async function switchSubTab(page, subtabName) {
+    await hideToast(page);
     await page.click(`button.sub-tab-btn[data-subtab="${subtabName}"]`);
     await page.waitForSelector(`#subtab-${subtabName}:not([hidden])`, { timeout: 5000 });
     await sleep(500);
