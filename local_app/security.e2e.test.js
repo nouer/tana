@@ -173,6 +173,12 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
     const waitIdle = () => page.waitForFunction(
         () => (document.documentElement.dataset.busy || '0') === '0', { timeout: 20000, polling: 50 });
 
+    /** テンキーが開いたことを確かめる（開くときの読み込みは data-busy に数えられるので、印が 0 に戻れば開いている） */
+    const numpadOpened = async () => {
+        await waitIdle();
+        expect(await page.$eval('#numpad-overlay', el => el.hidden)).toBe(false);
+    };
+
     async function waitReady() {
         await page.waitForFunction(() => window.appReady === true, { timeout: 30000, polling: 100 });
     }
@@ -317,7 +323,9 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.select(`#${type}-product`, productId);
         await page.$eval(`#${type}-quantity`, (el, v) => { el.value = v; }, String(quantity));
         if (lot !== undefined) {
-            await page.waitForFunction(t => !document.getElementById(`${t}-lot-number-group`).hidden, { polling: 50 }, type);
+            // ロット欄の切り替えは data-busy に数えられる
+            await waitIdle();
+            expect(await page.$eval(`#${type}-lot-number-group`, el => el.hidden)).toBe(false);
             await page.$eval(`#${type}-lot-number`, (el, v) => { el.value = v; }, lot);
         }
         if (expiry !== undefined) await page.$eval(`#${type}-expiry-date`, (el, v) => { el.value = v; }, expiry);
@@ -388,7 +396,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await clickTab('inventory');
         await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 1, { polling: 100 });
         await click('#active-count-section .count-item');
-        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 100 });
+        await numpadOpened();
         await click('#numpad-cancel-btn');
         expect(await page.evaluate(() => window.__x)).toEqual([]);
         expect(await page.evaluate(() => document.querySelectorAll('img[onerror], [onclick]').length)).toBe(0);
@@ -456,16 +464,9 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         // 通知を OFF・削除済みの商品・写真つきの商品を用意する
         await clickTab('settings');
         await page.evaluate(() => { const el = document.getElementById('setting-notify-enabled'); el.checked = false; el.dispatchEvent(new Event('change')); });
-        // 通知の設定が DB に書かれるのを待つ（change の保存は待たずに走る）
-        await page.waitForFunction(() => new Promise((resolve) => {
-            const r = indexedDB.open('TanaDB');
-            r.onsuccess = () => {
-                const q = r.result.transaction('app_settings', 'readonly').objectStore('app_settings').get('notification_enabled');
-                q.onsuccess = () => { r.result.close(); resolve(!!q.result && q.result.value === false); };
-                q.onerror = () => { r.result.close(); resolve(false); };
-            };
-            r.onerror = () => resolve(false);
-        }), { polling: 100 });
+        // 通知の設定の保存は data-busy に数えられる。印が 0 に戻れば DB に書かれている
+        await waitIdle();
+        expect((await dbAll('app_settings')).find(r => r.id === 'notification_enabled').value).toBe(false);
         await dbPut('products', [P({ id: 'rt_photo', productCode: 'RT-1', name: '写真つき', photo: 'data:image/png;base64,iVBORw0KGgo=' }), P({ id: 'rt_del', productCode: 'RT-2', name: '削除済み', isActive: false })]);
         const before = {};
         for (const s of ['products', 'stock_transactions', 'inventory_counts']) before[s] = await dbAll(s);
@@ -585,13 +586,13 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length > 1, { polling: 100 });
         const countItem = (i) => page.evaluate((idx) => document.querySelectorAll('#active-count-section .count-item')[idx].click(), i);
         await countItem(0);
-        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await numpadOpened();
         await click('.numpad-btn[data-numpad="0"]');
         await click('#numpad-confirm-btn');
         await page.waitForFunction(() => document.getElementById('numpad-overlay').hidden, { polling: 50 });
         expect(await page.$eval('#numpad-display', el => el.textContent)).not.toMatch(/confirm/);
         await countItem(1);
-        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await numpadOpened();
         await click('.numpad-btn[data-numpad="C"]');
         await click('#numpad-confirm-btn');
         await page.waitForFunction(() => document.getElementById('numpad-overlay').hidden, { polling: 50 });
@@ -600,7 +601,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect(count.items[1]).toMatchObject({ actualQuantity: 0, status: 'counted' });
         // 数字を押して確定すると、その数になる
         await countItem(2);
-        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await numpadOpened();
         await click('.numpad-btn[data-numpad="C"]');
         await click('.numpad-btn[data-numpad="1"]');
         await click('.numpad-btn[data-numpad="2"]');
@@ -623,7 +624,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await clickTab('inventory');
         await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 1, { polling: 100 });
         await click('#active-count-section .count-item');
-        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await numpadOpened();
         await click('.numpad-btn[data-numpad="C"]');
         for (const d of ['2', '5', '0']) await click(`.numpad-btn[data-numpad="${d}"]`);
         await click('#numpad-confirm-btn');
@@ -775,7 +776,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await click('#start-count-btn');
         await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length > 0, { polling: 100 });
         await click('#active-count-section .count-item');
-        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await numpadOpened();
         expect(await shown()).toEqual([]);
     });
 
@@ -793,8 +794,10 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await click('#product-detail-delete-btn');
         await confirmOk();
         await waitToast(/削除しました/);
+        // 削除の書き込みと描き直しは data-busy に数えられる
+        await waitIdle();
         await clickTab('dashboard');
-        await page.waitForFunction(() => document.getElementById('dashboard-total-stock').textContent === '7', { polling: 100, timeout: 10000 }).catch(() => {});
+        await waitIdle();
         expect(await page.$eval('#dashboard-total-stock', el => el.textContent)).toBe('7');
         // 同じコードで新規登録
         await clickTab('products');
@@ -1123,7 +1126,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         const idx = await page.evaluate(() => [...document.querySelectorAll('#active-count-section .count-item')]
             .findIndex(el => el.textContent.includes('大量入庫')));
         await page.evaluate((i) => document.querySelectorAll('#active-count-section .count-item')[i].click(), idx);
-        await page.waitForFunction(() => !document.getElementById('numpad-overlay').hidden, { polling: 50 });
+        await numpadOpened();
         await click('.numpad-btn[data-numpad="C"]');
         await click('.numpad-btn[data-numpad="0"]');
         await click('#numpad-confirm-btn');
@@ -1508,6 +1511,171 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.$eval('#product-min-stock', el => { el.value = ''; });
         await save(/更新しました/);
         expect(await minStockOf('n0')).toBe(4);
+    });
+
+    test('PRC-001: 商品の価格は取り込みと同じく小数を受け付け、詳細・編集の欄・保存し直しで値が変わらない（T1）', async () => {
+        await openFreshPage({ empty: true });
+        // 取り込みで受け付ける小数（桁の多いもの・指数表記になる小さい値）を、取り込みから入れる
+        const file = writeTmp('prc.json', fileOf({ products: [
+            P({ id: 'd1', productCode: 'D-1', name: '小数の価格', defaultPrice: 1234.5678, costPrice: 12.345 }),
+            P({ id: 'd2', productCode: 'D-2', name: '小さい価格', defaultPrice: 1e-7, costPrice: 0.5 }),
+        ] }));
+        expect(await importFile(file)).toMatch(/インポートが完了/);
+        await clickTab('products');
+
+        const openDetail = async (id) => {
+            await page.waitForFunction(i => !!document.querySelector(`.product-card[data-id="${i}"]`), { polling: 100 }, id);
+            await page.evaluate(i => document.querySelector(`.product-card[data-id="${i}"]`).click(), id);
+            await waitIdle();
+            expect(await page.$eval('#product-detail-overlay', el => el.hidden)).toBe(false);
+        };
+        const detailRow = (label) => page.evaluate(l => {
+            const tr = [...document.querySelectorAll('#product-detail-info .detail-table tr')].find(r => r.querySelector('th').textContent === l);
+            return tr ? tr.querySelector('td').textContent : null;
+        }, label);
+        const openEdit = async (id) => {
+            await openDetail(id);
+            await click('#product-detail-edit-btn');
+            await waitIdle();
+            expect(await page.$eval('#product-form-overlay', el => el.hidden)).toBe(false);
+        };
+        const save = async (pattern) => {
+            await resetToast();
+            await click('#save-product-btn');
+            await waitToast(pattern);
+        };
+        const priceOf = async (id) => {
+            const p = (await dbAll('products')).find(x => x.id === id);
+            return [p.defaultPrice, p.costPrice];
+        };
+
+        // 詳細: 小数を丸めず、指数表記にしない
+        await openDetail('d1');
+        expect(await detailRow('販売価格')).toBe('1,234.5678 円');
+        expect(await detailRow('仕入価格')).toBe('12.345 円');
+        await click('#product-detail-overlay .overlay-close-btn');
+        await openDetail('d2');
+        expect(await detailRow('販売価格')).toBe('0.0000001 円');
+        await click('#product-detail-overlay .overlay-close-btn');
+
+        // 編集の欄: 読み戻せる形で出て、触らずに保存しても値は変わらない
+        for (const [id, prices, shown] of [['d1', [1234.5678, 12.345], ['1234.5678', '12.345']], ['d2', [1e-7, 0.5], ['0.0000001', '0.5']]]) {
+            await openEdit(id);
+            expect(await page.$eval('#product-default-price', el => el.value)).toBe(shown[0]);
+            expect(await page.$eval('#product-cost-price', el => el.value)).toBe(shown[1]);
+            expect(await page.$eval('#product-default-price', el => el.validity.valid)).toBe(true);
+            await save(/更新しました/);
+            expect(await priceOf(id)).toEqual(prices);
+        }
+
+        // 画面から小数を入れて保存できる
+        await openEdit('d1');
+        await page.$eval('#product-default-price', el => { el.value = '98.76'; });
+        await page.$eval('#product-cost-price', el => { el.value = '0.05'; });
+        await save(/更新しました/);
+        expect(await priceOf('d1')).toEqual([98.76, 0.05]);
+
+        // 取り込みで拒む値は、画面でも拒む（負・指数表記・上限超え）
+        for (const bad of ['-1', '1e3', '1000000000']) {
+            await openEdit('d1');
+            await page.$eval('#product-default-price', (el, v) => { el.value = v; }, bad);
+            await save(/販売価格は0〜999999999の数/);
+            expect(await page.$eval('#product-form-overlay', el => el.hidden)).toBe(false);
+            await click('#product-form-overlay .overlay-close-btn');
+            await waitIdle();
+        }
+        expect(await priceOf('d1')).toEqual([98.76, 0.05]);
+
+        // エクスポートした形のまま取り込み直せる（バックアップの往復）
+        const exported = { products: await dbAll('products') };
+        expect(await importFile(writeTmp('prc2.json', fileOf(exported)))).toMatch(/インポートが完了/);
+        expect(await priceOf('d1')).toEqual([98.76, 0.05]);
+        expect(await priceOf('d2')).toEqual([1e-7, 0.5]);
+    });
+
+    test('BUSY-001: 商品の削除・テンキーの読み込み・ロット欄の切り替え・棚卸履歴の詳細・通知設定の保存は「描き終わった」印に入り、印だけで結果を待てる（T2）', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [
+            P({ id: 'b1', productCode: 'B-1', name: '期限あり', trackExpiry: true }),
+            P({ id: 'b2', productCode: 'B-2', name: '期限なし' }),
+        ]);
+        await dbPut('inventory_counts', [
+            { id: 'kh', countDate: '2026-11-01', status: 'completed', completedAt: '2026-11-01T09:00:00.000Z',
+                items: [{ productId: 'b2', productName: '期限なし', productCode: 'B-2', unit: '個', systemQuantity: 0, actualQuantity: 0, status: 'counted' }] },
+            { id: 'ka', countDate: '2026-12-01', status: 'in_progress',
+                items: [{ productId: 'b1', productName: '期限あり', productCode: 'B-1', unit: '個', systemQuantity: 0, actualQuantity: null, status: 'uncounted' }] },
+        ]);
+        await reload();
+
+        /** data-busy の値の移り変わりを記録し始める（0 より大きくなったか＝印に入ったか） */
+        const watchBusy = () => page.evaluate(() => {
+            window.__busySeen = [];
+            if (window.__busyObserver) window.__busyObserver.disconnect();
+            window.__busyObserver = new MutationObserver(() => window.__busySeen.push(document.documentElement.dataset.busy));
+            window.__busyObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-busy'] });
+        });
+        const busyWasRaised = () => page.evaluate(() => window.__busySeen.some(v => Number(v) > 0));
+
+        // テンキーを開くときの読み込み: 印が 0 に戻った時点で開いている
+        await clickTab('inventory');
+        await waitIdle();
+        await watchBusy();
+        await click('#active-count-section .count-item');
+        await waitIdle();
+        expect(await busyWasRaised()).toBe(true);
+        expect(await page.$eval('#numpad-overlay', el => el.hidden)).toBe(false);
+        expect(await page.$eval('#numpad-product-name', el => el.textContent)).toBe('期限あり');
+        await click('#numpad-cancel-btn');
+
+        // 棚卸履歴の詳細: 印が 0 に戻った時点で開いて品目が描かれている
+        await watchBusy();
+        await click('.count-history-item[data-count-id="kh"]');
+        await waitIdle();
+        expect(await busyWasRaised()).toBe(true);
+        expect(await page.$eval('#count-history-detail-overlay', el => el.hidden)).toBe(false);
+        expect(await page.$$eval('#count-history-detail-items .report-table tbody tr', trs => trs.length)).toBe(1);
+        await click('#close-count-history-detail');
+
+        // 取引の商品を選んだときのロット欄の切り替え: 期限ありで出て、期限なしで隠れる
+        await clickTab('transactions');
+        await clickSubTab('transactions', 'receive');
+        await waitIdle();
+        await page.waitForFunction(() => [...document.getElementById('receive-product').options].some(o => o.value === 'b1'), { polling: 100 });
+        await watchBusy();
+        await page.select('#receive-product', 'b1');
+        await waitIdle();
+        expect(await busyWasRaised()).toBe(true);
+        expect(await page.$eval('#receive-lot-number-group', el => el.hidden)).toBe(false);
+        expect(await page.$eval('#receive-expiry-date-group', el => el.hidden)).toBe(false);
+        await page.select('#receive-product', 'b2');
+        await waitIdle();
+        expect(await page.$eval('#receive-lot-number-group', el => el.hidden)).toBe(true);
+
+        // 通知設定の保存: 印が 0 に戻った時点で DB に書かれている
+        await clickTab('settings');
+        await waitIdle();
+        await watchBusy();
+        await page.evaluate(() => { const el = document.getElementById('setting-notify-enabled'); el.checked = false; el.dispatchEvent(new Event('change')); });
+        await waitIdle();
+        expect(await busyWasRaised()).toBe(true);
+        expect((await dbAll('app_settings')).find(r => r.id === 'notification_enabled')).toEqual({ id: 'notification_enabled', value: false });
+
+        // 商品の削除: 確認ダイアログの間は印に入らず（待ちが止まらない）、OK の後の書き込みと描き直しが入る
+        await clickTab('products');
+        await waitIdle();
+        await page.evaluate(() => document.querySelector('.product-card[data-id="b2"]').click());
+        await waitIdle();
+        await click('#product-detail-delete-btn');
+        await waitDialog();
+        await waitIdle();
+        await watchBusy();
+        await click('#confirm-ok-btn');
+        await waitIdle();
+        expect(await busyWasRaised()).toBe(true);
+        expect((await dbAll('products')).find(p => p.id === 'b2').isActive).toBe(false);
+        expect(await page.$$eval('.product-card', cards => cards.map(c => c.dataset.id))).toEqual(['b1']);
+        expect(await page.$eval('#product-detail-overlay', el => el.hidden)).toBe(true);
+        expect(pageErrors).toEqual([]);
     });
 
     // =========================================================================

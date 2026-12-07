@@ -336,8 +336,10 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             await page.evaluate(() => {
                 onTransactionProductChange(document.getElementById('receive-product'), 'receive');
             });
-            await page.waitForSelector('#receive-lot-number-group:not([hidden])', { timeout: 5000 });
-            await page.waitForSelector('#receive-expiry-date-group:not([hidden])', { timeout: 5000 });
+            // ロット欄の切り替えは data-busy に数えられる
+            await waitIdle();
+            expect(await page.$eval('#receive-lot-number-group', el => el.hidden)).toBe(false);
+            expect(await page.$eval('#receive-expiry-date-group', el => el.hidden)).toBe(false);
 
             await page.$eval('#receive-quantity', el => el.value = '');
             await page.type('#receive-quantity', '200');
@@ -758,8 +760,8 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
 
             // openNumpad を直接呼び出してテンキーを開く
             await page.evaluate((idx) => openNumpad(idx), itemIndex);
-            // テンキーは品目を読み込んでから開く（開かなければ下の expect で落ちる）
-            await page.waitForSelector('#numpad-overlay:not([hidden])', { timeout: 5000 }).catch(() => {});
+            // テンキーは品目を読み込んでから開く。読み込みは data-busy に数えられる
+            await waitIdle();
 
             // テンキーが開くことを確認
             const numpadVisible = await page.$eval('#numpad-overlay', el => !el.hidden);
@@ -801,7 +803,7 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             expect(itemIndex).toBeGreaterThanOrEqual(0);
 
             await page.evaluate((idx) => openNumpad(idx), itemIndex);
-            await page.waitForSelector('#numpad-overlay:not([hidden])', { timeout: 5000 }).catch(() => {});
+            await waitIdle();
 
             const numpadVisible = await page.$eval('#numpad-overlay', el => !el.hidden);
             expect(numpadVisible).toBe(true);
@@ -1235,10 +1237,11 @@ describeE2E('Tana Workflow E2E Tests — さくらクリニック', () => {
             // 削除ボタンをクリック
             await page.click('#product-detail-delete-btn');
             await acceptConfirmDialog();
-            // deleteProduct は data-busy に数えられないので、削除のトーストと詳細が閉じるのを待つ
+            // 削除の書き込みと一覧の描き直しは data-busy に数えられる。印が 0 に戻れば削除は済んでいる
             const toast = await waitForToast(10000);
             expect(toast).toMatch(/商品を削除しました/);
-            await page.waitForSelector('#product-detail-overlay', { hidden: true, timeout: 5000 });
+            await waitIdle();
+            expect(await page.$eval('#product-detail-overlay', el => el.hidden)).toBe(true);
 
             // 商品数が1減っていることを確認
             const countAfter = await getProductCount();

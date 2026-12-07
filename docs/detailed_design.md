@@ -176,7 +176,7 @@
 使う場面は、保存・棚卸の開始/確定/完了/中止・インポート。
 
 **描き終わった印**（`trackBusy`・`<html data-busy>`）: 走っている読み込み・保存の数を `document.documentElement.dataset.busy` に写す。
-数に入れるのは、`switchTab`・`switchSubTab` が呼ぶタブ・サブタブの読み込み、商品の絞り込み、レポート・履歴の絞り込みの読み込み、クリックから開く商品詳細、商品フォームの読み込み（編集の商品の取得・新規の採番）、`runExclusive` の処理。
+数に入れるのは、`switchTab`・`switchSubTab` が呼ぶタブ・サブタブの読み込み、商品の絞り込み、レポート・履歴の絞り込みの読み込み、クリックから開く商品詳細、商品フォームの読み込み（編集の商品の取得・新規の採番）、`runExclusive` の処理、商品の削除（確認ダイアログの後の書き込みと一覧の描き直し。ダイアログの間は数えない）、テンキーを開くときの品目の読み込み、取引の商品を選んだときのロット・期限の欄の出し分け、棚卸履歴の詳細、通知設定の保存。
 終わったら（失敗しても）数から外す。0 が「描き終わった」で、E2E はこれを待つ（固定の時間を待たない）。画面の動きは変えない。
 
 ### 2.3 商品操作
@@ -366,8 +366,8 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | product-jan-code | JANコード | text | - | JAN-8/JAN-13形式 |
 | product-category | カテゴリ | select | required | 選択肢: 消耗品（consumable）、物販（retail） |
 | product-unit | 単位 | text | - | placeholder: 「例: 個、本、箱」。デフォルト: 「個」 |
-| product-default-price | 販売価格 | number | - | min=0、step=1。整数 0〜999999999（空は 0） |
-| product-cost-price | 仕入価格 | number | - | min=0、step=1。整数 0〜999999999（空は 0） |
+| product-default-price | 販売価格 | number | - | min=0、step=any、inputmode=decimal。取り込み（`PRODUCT_SCHEMA`）と同じ 0〜999999999 の数で、小数も受け付け、小数の桁は制限しない（`parsePriceInput`。`1e3` のような指数表記・負・上限超えは拒む。空は 0）。欄へは `formatPlainNumber` で指数表記にせずに入れ、触らずに保存しても値は変わらない |
+| product-cost-price | 仕入価格 | number | - | 販売価格と同じ |
 | product-track-expiry | 使用期限を管理する | checkbox | - | チェック時に期限アラート日数フィールドを表示 |
 | product-expiry-alert-days | 期限アラート日数 | number | - | HTML の属性は min=0・max=3650。新規時の初期値は在庫設定の期限アラート日数。空で保存すると在庫設定の日数。自前の日数を持たない商品（新規を含む）は、欄が開いたときの値のまま保存すると日数を書き込まず、在庫設定の日数に従い続ける。`product-track-expiry` チェック時のみ表示 |
 | product-min-stock | 最低在庫数 | number | - | min=0、step=1。整数 0〜999999。新規は在庫不足アラート閾値を初期値にする。空欄は閾値として読む |

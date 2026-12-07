@@ -1592,3 +1592,49 @@ describe('在庫不足の判定（現在庫 < 最低在庫）と最低在庫数�
         expect(r.valid).toBe(true);
     });
 });
+
+// ============================================================
+// 商品の価格の小数（T1）: 画面の入力・検証・表示を取り込み（PRODUCT_SCHEMA の 0〜MAX_AMOUNT の数）に合わせる
+// ============================================================
+describe('商品の価格の小数（取り込みと同じ規則）', () => {
+    test('UT-PRC-001: 価格の入力は空なら null、0〜MAX_AMOUNT の数（小数の桁は取り込みと同じく制限なし）', () => {
+        expect(TanaCalc.parsePriceInput('', '販売価格')).toEqual({ value: null });
+        expect(TanaCalc.parsePriceInput('120', '販売価格')).toEqual({ value: 120 });
+        expect(TanaCalc.parsePriceInput('12.5', '販売価格')).toEqual({ value: 12.5 });
+        expect(TanaCalc.parsePriceInput('0.0000001', '販売価格')).toEqual({ value: 1e-7 });
+        expect(TanaCalc.parsePriceInput('999999999', '販売価格')).toEqual({ value: 999999999 });
+        expect(TanaCalc.parsePriceInput(' 3.25 ', '販売価格')).toEqual({ value: 3.25 });
+        ['-1', '1e3', 'x', '1.', '.5.5', '999999999.5', '1,000', 'Infinity', 'NaN'].forEach(v => {
+            const r = TanaCalc.parsePriceInput(v, '販売価格');
+            expect(r.error).toMatch(/^販売価格は/);
+        });
+    });
+
+    test('UT-PRC-002: 取り込みで受け付ける価格は、画面の入力でもそのまま受け付ける（往復で値が変わらない）', () => {
+        const accepted = [0, 1, 12.5, 0.1, 0.30000000000000004, 1e-7, 1.5e-10, 123456789.123, 999999999, 98.7654321];
+        accepted.forEach(v => {
+            // 取り込みの検証を通る値か
+            const imported = TanaCalc.validateImportData({
+                appName: 'tana', products: [{ id: 'p1', name: 'a', category: 'consumable', defaultPrice: v, costPrice: v }],
+                stock_transactions: [], inventory_counts: [],
+            });
+            expect(imported.errors).toEqual([]);
+            // 画面の欄へ入れる文字列にして、読み戻すと同じ値
+            const shown = TanaCalc.formatPlainNumber(v);
+            expect(shown).not.toMatch(/e/i);
+            expect(TanaCalc.parsePriceInput(shown, '販売価格')).toEqual({ value: v });
+            // 画面の保存の検証も通る
+            expect(TanaCalc.validateProduct({ name: 'a', category: 'consumable', defaultPrice: v, costPrice: v }).valid).toBe(true);
+        });
+    });
+
+    test('UT-PRC-003: 金額の表示は小数を丸めず、指数表記にしない', () => {
+        expect(TanaCalc.formatCurrency(1234.5)).toBe('¥1,234.5');
+        expect(TanaCalc.formatCurrency(1234567.125)).toBe('¥1,234,567.125');
+        expect(TanaCalc.formatCurrency(1e-7)).toBe('¥0.0000001');
+        expect(TanaCalc.formatCurrency(98.7654321)).toBe('¥98.7654321');
+        expect(TanaCalc.formatAmount(1234.5678)).toBe('1,234.5678');
+        expect(TanaCalc.formatAmount(1.5e-10)).toBe('0.00000000015');
+        expect(TanaCalc.formatAmount(999999999)).toBe('999,999,999');
+    });
+});

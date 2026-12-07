@@ -798,6 +798,52 @@ function parseAmountInput(str) {
     return { value: n };
 }
 
+/**
+ * 商品の価格の入力（販売価格・仕入価格）を読む。取り込み（PRODUCT_SCHEMA の 0〜MAX_AMOUNT の数）と同じ規則で、
+ * 小数も受け付け、小数の桁は制限しない（取り込んだ値・復元した値を、画面で開いてそのまま保存し直せるように）
+ * @param {string} str - 欄の文字列
+ * @param {string} label - エラーに出す項目名
+ * @returns {{value: number|null}|{error: string}} 空欄は null
+ */
+function parsePriceInput(str, label) {
+    var t = String(str === null || str === undefined ? '' : str).trim();
+    if (t === '') return { value: null };
+    var n = Number(t);
+    if (!/^\d+(\.\d+)?$/.test(t) || !Number.isFinite(n) || n > MAX_AMOUNT) {
+        return { error: label + 'は0〜' + MAX_AMOUNT + 'の数（小数も可）で入力してください' };
+    }
+    return { value: n };
+}
+
+/**
+ * 数を指数表記にしない文字列にする（1e-7 → "0.0000001"）。桁は String(n) と同じ最短の表し方で、読み戻すと同じ値になる
+ * @param {number} n
+ * @returns {string}
+ */
+function formatPlainNumber(n) {
+    var s = String(n);
+    var m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+    if (!m) return s;
+    var digits = m[2] + (m[3] || '');
+    var exp = Number(m[4]);
+    if (exp < 0) return m[1] + '0.' + '0'.repeat(-exp - 1) + digits;
+    if (digits.length <= exp + 1) return m[1] + digits + '0'.repeat(exp + 1 - digits.length);
+    return m[1] + digits.slice(0, exp + 1) + '.' + digits.slice(exp + 1);
+}
+
+/**
+ * 金額を3桁区切りで表す（小数は丸めない。指数表記にしない）
+ * @param {number} amount
+ * @returns {string}
+ */
+function formatAmount(amount) {
+    var num = Number(amount);
+    if (!Number.isFinite(num)) return '0';
+    var parts = formatPlainNumber(Math.abs(num)).split('.');
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (num < 0 ? '-' : '') + parts.join('.');
+}
+
 var PHOTO_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
 /** 写真の文字数の上限（data URL。アプリが作る写真は 400px 幅の JPEG で数十KB） */
 var MAX_PHOTO_LENGTH = 2 * 1024 * 1024;
@@ -1321,14 +1367,7 @@ function formatCurrency(amount) {
     if (amount === null || amount === undefined || isNaN(Number(amount))) {
         return '\u00a50';
     }
-    var num = Number(amount);
-    var parts = Math.abs(num).toString().split('.');
-    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-    var formatted = parts.join('.');
-    if (num < 0) {
-        formatted = '-' + formatted;
-    }
-    return '\u00a5' + formatted;
+    return '\u00a5' + formatAmount(amount);
 }
 
 /**
@@ -1615,6 +1654,9 @@ var TanaCalcExports = {
     validateJanCode: validateJanCode,
     parseQuantityInput: parseQuantityInput,
     parseAmountInput: parseAmountInput,
+    parsePriceInput: parsePriceInput,
+    formatPlainNumber: formatPlainNumber,
+    formatAmount: formatAmount,
     isSafePhotoDataUrl: isSafePhotoDataUrl,
     normalizeInventorySettings: normalizeInventorySettings,
     validateSettingValue: validateSettingValue,

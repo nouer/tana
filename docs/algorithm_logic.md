@@ -1444,6 +1444,22 @@ FUNCTION parseAmountInput(str)
 END FUNCTION
 ```
 
+商品の価格（販売価格・仕入価格）は、取り込み（`PRODUCT_SCHEMA` の `F.num(0, 999999999)`）と同じ規則で読む。
+取り込みが小数の桁を制限していないので、画面も制限しない（取り込んだ値・復元した値を開いて、そのまま保存し直せるように）。
+
+```
+FUNCTION parsePriceInput(str, label)
+    t = String(str OR '').trim()
+    IF t === '' THEN RETURN {value: null}          // 呼び出し側（readPriceField）が 0 にする
+    IF t が /^\d+(\.\d+)?$/ に合わない OR Number(t) が有限でない OR Number(t) > 999999999
+        THEN エラー label + 'は0〜999999999の数（小数も可）で入力してください'
+    RETURN {value: Number(t)}
+END FUNCTION
+
+FUNCTION formatPlainNumber(n)   // 欄へ入れる文字列。String(n) が指数表記（1e-7）のときだけ桁を並べ直す
+FUNCTION formatAmount(n)        // 3桁区切り。小数は丸めない（formatCurrency と商品詳細の価格が使う）
+```
+
 | 入力 | parseQuantityInput | 理由 |
 |------|-------------------|------|
 | `"5"` | 5 | |
@@ -1635,8 +1651,8 @@ FUNCTION formatCurrency(amount)
 
     num = Number(amount)
 
-    // 絶対値を文字列に変換
-    parts = |num| を文字列に変換し、"." で分割
+    // 絶対値を文字列に変換（formatAmount。指数表記にしない formatPlainNumber を使い、小数は丸めない。1e-7 → 0.0000001）
+    parts = formatPlainNumber(|num|) を "." で分割
     // 整数部に 3桁ごとにカンマを挿入
     parts[0] に正規表現で 3桁区切りカンマを挿入
     formatted = parts を "." で結合
@@ -2351,6 +2367,8 @@ part2 = Math.random() → 0.7382... → "0.7382...".toString(36) → "0.q8f..." 
 | 25 | `validateImportData` | 5.4 | `normalizeBySchema`・`normalizeImportSettings`（非公開）, `validateJanCode`, `isSafePhotoDataUrl`, `isValidDateString` |
 | 26 | `parseQuantityInput` | 5.5 | なし |
 | 27 | `parseAmountInput` | 5.5 | なし |
+| 27a | `parsePriceInput` | 5.5 | なし |
+| 27b | `formatPlainNumber`・`formatAmount` | 5.5 | なし |
 | 28 | `isSafePhotoDataUrl` | 5.6 | なし |
 | 29 | `normalizeInventorySettings` | 5.6 | なし |
 | 30 | `generateProductCode` | 6.1 | なし |

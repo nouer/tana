@@ -308,9 +308,8 @@ describeE2E('Tana E2E Tests', () => {
             await page.click('#setting-notify-enabled');
             const after = await page.$eval('#setting-notify-enabled', el => el.checked);
             expect(after).toBe(!before);
-            // change イベントで即保存される。保存は data-busy に数えられないので、切り替えた値が DB に入るのを待つ
-            await page.waitForFunction(async (want) => (await getSetting('notification_enabled')) === want,
-                { timeout: 5000, polling: 50 }, after);
+            // change イベントで即保存される。保存は data-busy に数えられるので、印が 0 に戻れば DB に入っている
+            await waitIdle();
             const saved = await page.evaluate(async () => {
                 const tx = window.db.transaction('app_settings', 'readonly');
                 const store = tx.objectStore('app_settings');
@@ -748,9 +747,10 @@ describeE2E('Tana E2E Tests', () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'receive');
 
-            // 商品選択（期限管理の商品なので、ロット番号の欄が出るのを待つ。出し分けは data-busy に数えられない）
+            // 商品選択（期限管理の商品なので、ロット番号の欄が出る。出し分けは data-busy に数えられる）
             await page.select('#receive-product', txTestProductId);
-            await page.waitForSelector('#receive-lot-number-group:not([hidden])', { timeout: 5000 });
+            await waitIdle();
+            expect(await page.$eval('#receive-lot-number-group', el => el.hidden)).toBe(false);
 
             // 数量
             await page.$eval('#receive-quantity', el => el.value = '');
@@ -829,9 +829,9 @@ describeE2E('Tana E2E Tests', () => {
             await switchToTab('transactions');
             await switchToSubTab('transactions', 'receive');
 
-            // trackExpiry = true の商品を選択（ロット番号の欄が出るのを待つ。出し分けは data-busy に数えられない）
+            // trackExpiry = true の商品を選択（ロット番号の欄の出し分けは data-busy に数えられる）
             await page.select('#receive-product', txTestProductId);
-            await page.waitForSelector('#receive-lot-number-group:not([hidden])', { timeout: 5000 });
+            await waitIdle();
 
             // ロット番号グループの表示を確認
             const lotVisible = await page.evaluate(() => {
@@ -1015,7 +1015,9 @@ describeE2E('Tana E2E Tests', () => {
             await ensureActiveCount();
             // 1品目めをテンキーで 18 と数える
             await page.evaluate(() => document.querySelectorAll('#active-count-section .count-item')[0].click());
-            await page.waitForSelector('#numpad-overlay:not([hidden])', { timeout: 5000 });
+            // テンキーを開くときの読み込みは data-busy に数えられる
+            await waitIdle();
+            expect(await page.$eval('#numpad-overlay', el => el.hidden)).toBe(false);
             await page.evaluate(() => {
                 const press = (v) => document.querySelector(`.numpad-btn[data-numpad="${v}"]`).click();
                 press('C'); press('1'); press('8');
@@ -1076,7 +1078,8 @@ describeE2E('Tana E2E Tests', () => {
             const targets = names.map(id => (id === 'cnt_prod_1' ? stockBefore[id] - 2 : stockBefore[id]));
             for (let i = 0; i < 2; i++) {
                 await page.evaluate((idx) => document.querySelectorAll('#active-count-section .count-item')[idx].click(), i);
-                await page.waitForSelector('#numpad-overlay:not([hidden])', { timeout: 5000 });
+                await waitIdle();
+                expect(await page.$eval('#numpad-overlay', el => el.hidden)).toBe(false);
                 await page.evaluate((digits) => {
                     const press = (v) => document.querySelector(`.numpad-btn[data-numpad="${v}"]`).click();
                     press('C');
@@ -1839,8 +1842,8 @@ describeE2E('Tana E2E Tests', () => {
             // 履歴が無ければ確かめずに通る形にしない（サンプルデータの完了済み棚卸が必ず出る）
             await page.waitForSelector('.count-history-item', { timeout: 5000 });
             await page.click('.count-history-item');
-            // 履歴の詳細の読み込みは data-busy に数えられないので、オーバーレイが出るのを待つ（出なければ null のまま下で落ちる）
-            await page.waitForSelector('#count-history-detail-overlay:not([hidden])', { timeout: 5000 }).catch(() => null);
+            // 履歴の詳細の読み込みは data-busy に数えられる。印が 0 に戻れば開いている
+            await waitIdle();
             const overlay = await page.$('#count-history-detail-overlay:not([hidden])');
             expect(overlay).not.toBeNull();
             await page.evaluate(() => { document.getElementById('count-history-detail-overlay').hidden = true; });
@@ -1851,8 +1854,9 @@ describeE2E('Tana E2E Tests', () => {
             // 履歴が無ければ確かめずに通る形にしない
             await page.waitForSelector('.count-history-item', { timeout: 5000 });
             await page.click('.count-history-item');
-            // 履歴の詳細の読み込みは data-busy に数えられないので、オーバーレイが出るのを待つ
-            await page.waitForSelector('#count-history-detail-overlay:not([hidden])', { timeout: 5000 });
+            // 履歴の詳細の読み込みは data-busy に数えられる。印が 0 に戻れば品目が描かれている
+            await waitIdle();
+            expect(await page.$eval('#count-history-detail-overlay', el => el.hidden)).toBe(false);
             const rows = await page.$$eval('#count-history-detail-items .report-table tbody tr', trs => trs.length);
             expect(rows).toBeGreaterThan(0);
             await page.evaluate(() => { document.getElementById('count-history-detail-overlay').hidden = true; });

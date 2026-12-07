@@ -618,8 +618,9 @@ function openProductForm(productId) {
             formMinStock = { shown: String(resolvedMin), own: !isBlankValue(product.minStock) };
             setVal('product-notes', product.notes);
             setVal('product-supplier', product.supplier);
-            setVal('product-default-price', product.defaultPrice);
-            setVal('product-cost-price', product.costPrice);
+            // 価格は小数も入る（取り込みと同じ規則）。指数表記（1e-7）にせず、読み戻せる形で入れる
+            setVal('product-default-price', priceFieldValue(product.defaultPrice));
+            setVal('product-cost-price', priceFieldValue(product.costPrice));
 
             const trackExpiryEl = document.getElementById('product-track-expiry');
             if (trackExpiryEl) trackExpiryEl.checked = product.trackExpiry === true;
@@ -682,6 +683,19 @@ function readIntField(id, label, emptyValue, max) {
     return { value: Number(raw) };
 }
 
+/** 価格の欄を読む（取り込みと同じ 0〜MAX_AMOUNT の数。小数も可）。空欄は 0 */
+function readPriceField(id, label) {
+    const el = document.getElementById(id);
+    const r = window.TanaCalc.parsePriceInput(el ? el.value : '', label);
+    if (r.error) return r;
+    return { value: r.value === null ? 0 : r.value };
+}
+
+/** 保存してある価格を欄へ入れる文字列にする（数でなければ空欄） */
+function priceFieldValue(value) {
+    return (typeof value === 'number' && Number.isFinite(value)) ? window.TanaCalc.formatPlainNumber(value) : '';
+}
+
 function readProductForm() {
     const TanaCalc = window.TanaCalc;
     const getValue = (id) => {
@@ -690,8 +704,8 @@ function readProductForm() {
     };
     // 空欄は期限アラート日数と同じく、そのときの既定（在庫不足アラート閾値）として読む
     const minStock = readIntField('product-min-stock', '最低在庫数', lowStockThreshold, TanaCalc.MAX_QUANTITY);
-    const defaultPrice = readIntField('product-default-price', '販売価格', 0, TanaCalc.MAX_AMOUNT);
-    const costPrice = readIntField('product-cost-price', '仕入価格', 0, TanaCalc.MAX_AMOUNT);
+    const defaultPrice = readPriceField('product-default-price', '販売価格');
+    const costPrice = readPriceField('product-cost-price', '仕入価格');
     const alertDays = readIntField('product-expiry-alert-days', '期限アラート日数', defaultExpiryAlertDays, TanaCalc.MAX_EXPIRY_ALERT_DAYS);
     const firstError = [minStock, defaultPrice, costPrice, alertDays].find(r => r.error);
     if (firstError) return { error: firstError.error };
@@ -821,7 +835,8 @@ async function showProductDetail(productId) {
     const stockClass = STOCK_STATUS_CLASS[TanaCalc.getStockStatus(stock, minStock)];
 
     const categoryLabel = TanaCalc.getCategoryLabel(product.category);
-    const yen = (v) => (num(v) ? num(v).toLocaleString() + ' 円' : '-');
+    // 小数は丸めずに出す（toLocaleString は小数3桁で丸める）
+    const yen = (v) => (num(v) ? TanaCalc.formatAmount(num(v)) + ' 円' : '-');
 
     const html = '<div class="product-detail">'
         + photoHtml
@@ -865,7 +880,11 @@ function closeProductDetail() {
 async function deleteProduct(productId) {
     const confirmed = await showConfirm('この商品を削除しますか？（在庫データは保持されます）');
     if (!confirmed) return;
+    // 確認の後の書き込みと一覧の描き直しを「描き終わった」印（data-busy）に入れる（確認ダイアログの間は数えない）
+    await trackBusy(removeProduct(productId));
+}
 
+async function removeProduct(productId) {
     try {
         await runWriteTx('products', (tx, ctx) => {
             const store = tx.objectStore('products');
@@ -1478,13 +1497,13 @@ function onTransactionProductChange(selectElement, type) {
         return;
     }
 
-    dbGet('products', productId).then(product => {
+    trackBusy(dbGet('products', productId).then(product => {
         // 読み込みの間に選び直されていたら、古い結果で表示を変えない
         if (selectElement.value !== productId) return;
         const show = !!(product && product.trackExpiry);
         if (lotNumberGroup) lotNumberGroup.hidden = !show;
         if (expiryDateGroup) expiryDateGroup.hidden = !show;
-    }).catch(err => console.error('Failed to load product:', err));
+    })).catch(err => console.error('Failed to load product:', err));
 }
 
 // =============================================================================
@@ -1712,7 +1731,7 @@ const NUMPAD_MAX_DIGITS = 6;
 function openNumpad(index) {
     const countId = activeCountId;
     if (!countId) return;
-    dbGet('inventory_counts', countId).then(activeCount => {
+    trackBusy(dbGet('inventory_counts', countId).then(activeCount => {
         const items = activeCount && Array.isArray(activeCount.items) ? activeCount.items : [];
         const item = items[index];
         if (!item || activeCount.status !== 'in_progress') return;
@@ -1731,7 +1750,7 @@ function openNumpad(index) {
         if (displayEl) displayEl.textContent = numpadValue || '0';
         setImagePhoto(document.getElementById('numpad-product-photo'), item.photo);
         if (overlay) overlay.hidden = false;
-    }).catch(err => console.error('Failed to open numpad:', err));
+    })).catch(err => console.error('Failed to open numpad:', err));
 }
 
 function closeNumpad() {
@@ -2961,7 +2980,7 @@ function initActionDelegation() {
                     if (actionEl.dataset.id) trackBusy(showProductDetail(actionEl.dataset.id)).catch(err => console.error('Failed to show product:', err));
                     return;
                 case 'show-count-history':
-                    if (actionEl.dataset.countId) showCountHistoryDetail(actionEl.dataset.countId);
+                    if (actionEl.dataset.countId) trackBusy(showCountHistoryDetail(actionEl.dataset.countId)).catch(err => console.error('Failed to show count:', err));
                     return;
                 case 'open-numpad': {
                     const index = Number(actionEl.dataset.index);
@@ -3122,7 +3141,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     document.getElementById('btn-open-notification').addEventListener('click', openNotificationPage);
     document.getElementById('setting-notify-enabled').addEventListener('change', (e) => {
-        saveSetting('notification_enabled', e.target.checked);
+        trackBusy(saveSetting('notification_enabled', e.target.checked)).catch(err => console.error('Failed to save notification setting:', err));
     });
 
     const exportBtn = document.getElementById('export-data-btn');
