@@ -1238,7 +1238,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         }
     });
 
-    test('BUG-026: 同じ商品が2回入った棚卸は、完了しても調整を二重に書かない（既に DB にある場合。R1-1）', async () => {
+    test('BUG-026: 同じ商品が2回入った棚卸は、完了しても調整を二重に書かない（既に DB にある場合。R1-1。第3回 T4 で、数が同じ2行は開いたときに1行にまとめる）', async () => {
         await openFreshPage({ empty: true });
         await dbPut('products', [P({ id: 'd1', productCode: 'D-1', name: '重なり' })]);
         await dbPut('stock_transactions', [T({ id: 'd1r', productId: 'd1', quantity: 10 })]);
@@ -1246,14 +1246,18 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await dbPut('inventory_counts', [{ id: 'c-dup', countDate: '2026-12-01', status: 'in_progress', createdAt: '2026-12-01T00:00:00.000Z', items: [item, { ...item }] }]);
         await reload();
         await clickTab('inventory');
-        await page.waitForFunction(() => document.querySelectorAll('#active-count-section .count-item').length === 2, { polling: 100 });
+        await waitIdle();
+        // 数が同じ2行は1行にまとめられる（T4）
+        expect(await page.$$eval('#active-count-section .count-item', els => els.length)).toBe(1);
         await resetToast();
         await clickButtonByText('#active-count-section', '棚卸完了');
         await confirmOk();
-        await waitToast(/同じ商品|棚卸完了|失敗/);
-        expect(await toastText()).toMatch(/同じ商品/);
-        expect(await stockOf('d1')).toBe(10);
-        expect((await dbAll('inventory_counts'))[0].status).toBe('in_progress');
+        await waitToast(/棚卸完了|同じ商品|失敗/);
+        expect(await toastText()).toMatch(/棚卸完了/);
+        // 調整は1件だけ（7 − 10 = −3）。二重に書かない
+        expect(await stockOf('d1')).toBe(7);
+        expect((await dbAll('stock_transactions')).filter(t => t.countId === 'c-dup').map(t => t.quantity)).toEqual([-3]);
+        expect((await dbAll('inventory_counts'))[0].status).toBe('completed');
     });
 
     test('BUG-027: インポートで受け付けない長さの値は、画面の保存でも受け付けない（商品の単位・事業者情報。R1-2）', async () => {
