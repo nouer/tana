@@ -3,7 +3,7 @@
  * アセットキャッシュによる完全オフライン対応
  */
 
-const CACHE_NAME = 'tana-v1.0.0-1796614709';
+const CACHE_NAME = 'tana-v1.0.0-1796616227';
 
 const PRECACHE_ASSETS = [
     '/',
@@ -22,13 +22,14 @@ const PRECACHE_ASSETS = [
     '/icons/favicon-16.png',
     '/manual.html',
     '/promotion.html',
-    '/usecases_showcase.html'
+    '/usecases_showcase.html',
+    '/docs.css'
 ];
 
 const CACHE_PREFIX = 'tana-';
 
 // 常にネットワークから取る（お知らせは変化を見るため、サンプルは毎回最新を検証するため）
-const NETWORK_ONLY_PATHS = ['/notify.html', '/sample_data.json'];
+const NETWORK_ONLY_PATHS = ['/notify.html', '/notify.css', '/sample_data.json'];
 
 /**
  * キャッシュに入れてよい要求か。同じオリジンで、クエリが無く、ネットワーク専用でないものだけ
