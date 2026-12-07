@@ -119,6 +119,13 @@ function createVersionServer() {
     };
 }
 
+/** データの多い端末: 足す取引の件数 */
+const HEAVY_TRANSACTIONS = 10000;
+/** 案内を押してから新しい版の画面が使えるようになるまでの期限（データの多い端末でも） */
+const UPDATE_DEADLINE_MS = 20000;
+/** 新しい Service Worker が installed から有効（activated）になるまでの期限 */
+const ACTIVATE_DEADLINE_MS = 10000;
+
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 const fileHash = (dir, asset) => sha(fs.readFileSync(path.join(dir, asset === '/' ? 'index.html' : asset.slice(1))));
 
@@ -158,8 +165,13 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         return browser;
     }
 
-    /** タブを開いてアプリの初期化まで待つ。お知らせ（notify.html）は配信に無いので出ない */
-    async function openTab({ ready = true } = {}) {
+    /**
+     * タブを開いてアプリの初期化まで待つ。配信には notify.html もあるので、お知らせを読んでいない端末ではお知らせのトーストが出る。
+     * realOpen: false（既定）なら window.open を止める（お知らせのトーストに当たっても新しいタブを開かない）。
+     * true なら実際の端末と同じく開く（開いたかをタブの一覧で見る）。
+     * onNewDocument: [関数, 引数]。画面の読み込みの最初（アプリより前）に動かす
+     */
+    async function openTab({ ready = true, realOpen = false, onNewDocument = null } = {}) {
         const page = await browser.newPage();
         page.setDefaultTimeout(30000);
         page.__errors = [];
@@ -167,7 +179,8 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         page.on('pageerror', e => page.__errors.push(e.message));
         page.on('framenavigated', f => { if (f === page.mainFrame()) page.__navs++; });
         cspWatchers.push(await watchCsp(page));
-        await page.evaluateOnNewDocument(() => { window.open = () => null; });
+        if (!realOpen) await page.evaluateOnNewDocument(() => { window.open = () => null; });
+        if (onNewDocument) await page.evaluateOnNewDocument(...onNewDocument);
         await page.goto(server.origin + '/', { waitUntil: 'domcontentloaded' });
         if (ready) await waitReady(page);
         return page;
@@ -189,6 +202,61 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         await navigated;
         await waitReady(page);
     }
+
+    /**
+     * 更新の案内を、本物のマウスのクリック（ボタンの真ん中の座標を押す）で押し、読み込み直して初期化が終わるまで待つ。
+     * el.click() と違い、ボタンの上に重なったもの（お知らせのトーストなど）があればそちらに当たる
+     */
+    async function pressBanner(page) {
+        const navigated = page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: UPDATE_DEADLINE_MS });
+        await page.click('#update-btn');
+        await navigated;
+        await waitReady(page);
+    }
+
+    /** 案内の「更新する」の真ん中に何があるか（本物のクリックが当たるもの）。onButton: ボタンそのものに当たる */
+    const bannerHit = (page) => page.evaluate(() => {
+        const btn = document.getElementById('update-btn');
+        const r = btn.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return { shown: !document.getElementById('update-banner').hidden, onButton: hit === btn };
+    });
+
+    /** お知らせのトーストが出るまで待つ（お知らせを読んでいない端末。開くと画面が notify.html の印を残すので、出るのは読むまで） */
+    const waitNoticeToast = (page) => page.waitForFunction(() => document.getElementById('toast').style.display === 'block'
+        && /お知らせ/.test(document.getElementById('toast-text').textContent), { polling: 100 });
+    const noticeToastShown = (page) => page.evaluate(() => document.getElementById('toast').style.display === 'block'
+        && /お知らせ/.test(document.getElementById('toast-text').textContent));
+
+    /** 開いているタブのパスの一覧（お知らせのページが開いたかを見る） */
+    const openPaths = async () => (await browser.pages()).map(p => p.url().replace(/^https?:\/\/[^/]+/, ''));
+
+    /** データの多い端末にする: 取引を HEAVY_TRANSACTIONS 件、DB へ直接足す（版によって画面が違うので） */
+    const putHeavyTransactions = (page) => page.evaluate((n) => new Promise((resolve, reject) => {
+        const r = indexedDB.open('TanaDB');
+        r.onsuccess = () => {
+            const tx = r.result.transaction('stock_transactions', 'readwrite');
+            const store = tx.objectStore('stock_transactions');
+            for (let i = 0; i < n; i++) {
+                store.put({ id: 'heavy' + i, productId: 'upg1', transactionType: 'receive', quantity: 1,
+                    date: '2026-12-01', createdAt: '2026-12-01T00:00:00.000Z' });
+            }
+            tx.oncomplete = () => { r.result.close(); resolve(); };
+            tx.onerror = () => reject(tx.error);
+        };
+        r.onerror = () => reject(r.error);
+    }), HEAVY_TRANSACTIONS);
+
+    /** 取引の件数（DB を直接数える） */
+    const transactionCount = (page) => page.evaluate(() => new Promise((resolve, reject) => {
+        const r = indexedDB.open('TanaDB');
+        r.onsuccess = () => {
+            const c = r.result.transaction('stock_transactions', 'readonly').objectStore('stock_transactions').count();
+            c.onsuccess = () => { r.result.close(); resolve(c.result); };
+            c.onerror = () => reject(c.error);
+        };
+        r.onerror = () => reject(r.error);
+    }));
 
     /** 古い版の画面で商品を1件入れる（アプリの DB に直接。版によって画面が違うので） */
     const putProduct = (page) => page.evaluate(() => new Promise((resolve, reject) => {
@@ -322,6 +390,37 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
             await clickBanner(page);
             await expectFullyNew(page, APP_DIR, v.dir);
         });
+
+        // 直す前の版の画面では、お知らせのトースト（上端・z-index 10000・自動で消えない）が案内の「更新する」を覆う。
+        // 古い版の CSS とコードは端末に残っていて直せず、入力途中のデータを消す強制の読み直しもしない。
+        // 1回目はトーストに当たってお知らせが開き、トーストが閉じる。2回目で移れる（docs/detailed_design.md 1.4）
+        test('UPD-006: 取引10,000件・お知らせを読んでいない古い版の端末は、1回目の本物のクリックでお知らせが開いてトーストが閉じ、2回目で期限内に新しい版へ移る', async () => {
+            const first = await installVersion(v.dir);
+            await putHeavyTransactions(first);
+            const count = await transactionCount(first);
+            await browser.close();
+            browser = null;
+            server.serve(APP_DIR);
+            await launch();
+            const page = await openTab({ realOpen: true });
+            await waitNoticeToast(page);
+            await waitBanner(page);
+            // 古い版では覆われている（この試験の前提。直せない古いコードの動き）
+            expect(await bannerHit(page)).toEqual({ shown: true, onButton: false });
+            const noticeTab = browser.waitForTarget(tg => /\/notify\.html$/.test(tg.url()), { timeout: 30000 });
+            await page.click('#update-btn');
+            await noticeTab;
+            expect(await noticeToastShown(page)).toBe(false);
+            await page.bringToFront();
+            // 読み直していない（古い版のまま）。トーストが閉じたので、案内のボタンに当たる
+            expect(await page.evaluate(() => window.APP_INFO.buildTime)).toBe(/buildTime: "([^"]*)"/.exec(fs.readFileSync(path.join(v.dir, 'version.js'), 'utf-8'))[1]);
+            expect(await bannerHit(page)).toEqual({ shown: true, onButton: true });
+            const started = Date.now();
+            await pressBanner(page);
+            expect(Date.now() - started).toBeLessThan(UPDATE_DEADLINE_MS);
+            await expectFullyNew(page, APP_DIR, v.dir);
+            expect(await transactionCount(page)).toBe(count);
+        });
     });
 
     test('UPD-004: 2つのタブで開いていて片方で更新すると、もう片方はバナーが出たままで、押せば新しい版になる（1つ前の版から）', async () => {
@@ -371,7 +470,97 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
             || !/別のタブ/.test(document.getElementById('toast-text').textContent))).toBe(true);
     });
 
+    // 古い版のコードは、案内が出た瞬間（新しい SW が installed になった直後）に押すと SKIP_WAITING を送り、controllerchange で読み直す。
+    // smrm では installed の瞬間の読み直しで止めかけた古い SW が起こし直され、新しい SW の有効化が約30秒止まった。
+    // tana は install で skipWaiting せず案内からの SKIP_WAITING で有効にする作りで、押した直後に読み直しても止まらないことを確かめる
+    test('UPD-007: 1つ前の版の画面が、新しい SW の installed の瞬間に案内を押しても、押してすぐ読み直しても、新しい SW が期限内に有効になる（各3回）', async () => {
+        const v = oldVersions[0];
+        for (const reloadToo of [false, true]) {
+            for (let round = 0; round < 3; round++) {
+                // 回ごとにまっさらな端末から（前の回で新しい版が入ったプロファイルを使い回さない）
+                if (browser) await browser.close();
+                browser = null;
+                profile = fs.mkdtempSync(path.join(TMP, 'profile-'));
+                await installVersion(v.dir);
+                await browser.close();
+                browser = null;
+                server.serve(APP_DIR);
+                await launch();
+                // 更新が始まる前（画面の読み込みの最初）に見張りを付け、新しい SW の statechange の installed を受けたその場で押す。
+                // 見張りはこのタブで1回だけ（押してすぐの読み直しの後の画面では付けない）。e2e-loads は読み込んだ画面の数
+                const page = await openTab({ ready: false, onNewDocument: [(reload) => {
+                    sessionStorage.setItem('e2e-loads', String(Number(sessionStorage.getItem('e2e-loads') || 0) + 1));
+                    if (sessionStorage.getItem('e2e-armed')) return;
+                    sessionStorage.setItem('e2e-armed', '1');
+                    navigator.serviceWorker.getRegistration().then((r) => {
+                        // 新しい SW が既に入り始めていれば、installed の瞬間を捕まえられない（この試験の前提が崩れている）
+                        if (!r || r.waiting || r.installing) { sessionStorage.setItem('e2e-installed-at', 'missed'); return; }
+                        r.addEventListener('updatefound', () => {
+                            const w = r.installing;
+                            w.addEventListener('statechange', () => {
+                                if (w.state !== 'installed') return;
+                                sessionStorage.setItem('e2e-installed-at', String(Date.now()));
+                                applyUpdate();
+                                if (reload) setTimeout(() => location.reload(), 0);
+                            });
+                        });
+                    });
+                }, reloadToo] });
+                // 押した後の読み直し（installed の瞬間に押す: controllerchange で、押してすぐ読み直す: その読み直しで）を待つ
+                await page.waitForFunction(() => (Number(sessionStorage.getItem('e2e-loads')) >= 2 && window.appReady === true)
+                    || sessionStorage.getItem('e2e-installed-at') === 'missed', { polling: 100, timeout: 60000 });
+                expect(await page.evaluate(() => sessionStorage.getItem('e2e-installed-at'))).toMatch(/^\d+$/);
+                await page.waitForFunction(() => navigator.serviceWorker.getRegistration()
+                    .then(r => !!r && !r.installing && !r.waiting && !!r.active && r.active.state === 'activated'),
+                { polling: 100, timeout: 60000 });
+                const installedAt = await page.evaluate(() => sessionStorage.getItem('e2e-installed-at'));
+                expect(installedAt).toMatch(/^\d+$/);
+                const elapsed = Date.now() - Number(installedAt);
+                console.log(`[UPD-007] ${reloadToo ? '押してすぐ読み直す' : 'installed の瞬間に押す'} ${round + 1}回目: installed から有効まで ${elapsed}ms`);
+                expect(elapsed).toBeGreaterThan(0);
+                expect(elapsed).toBeLessThan(ACTIVATE_DEADLINE_MS);
+                if (reloadToo) {
+                    // 押してすぐの読み直しは、新しい SW が有効になる前なら古い SW が古い画面を返す（その画面は案内を押していないので
+                    // controllerchange で読み直さない）。利用者がもう一度開けば新しい版になる
+                    await page.reload({ waitUntil: 'domcontentloaded' });
+                }
+                await waitReady(page);
+                await expectFullyNew(page, APP_DIR, v.dir);
+            }
+        }
+    });
+
     // ---- 今の版 → 次の版（今の版のコードが、次の更新でどう動くか） ----
+
+    // お知らせのトーストが案内の「更新する」を覆うと、押してもお知らせが開くだけで読み直さない（smrm の本番 2026-12-07 と同じ形）。
+    // 案内が出ている間はトーストを案内の下へずらす。実際の端末と同じく、お知らせを止めず、データの多い端末で、本物のクリックで押す
+    test.each([[375, 667], [1280, 800]])('UPD-014: 幅 %dpx・お知らせのトーストが出ている取引10,000件の端末でも、案内のボタンが隠れず、本物のクリック1回で期限内に次の版へ移る', async (width, height) => {
+        const first = await installVersion(APP_DIR);
+        await putHeavyTransactions(first);
+        const count = await transactionCount(first);
+        await browser.close();
+        browser = null;
+        server.serve(nextDir);
+        await launch();
+        const page = await openTab({ realOpen: true });
+        await page.setViewport({ width, height });
+        await waitNoticeToast(page);
+        await waitBanner(page);
+        expect(await bannerHit(page)).toEqual({ shown: true, onButton: true });
+        // トーストは案内の下にあり、重ならない
+        const gap = await page.evaluate(() => document.getElementById('toast').getBoundingClientRect().top
+            - document.getElementById('update-banner').getBoundingClientRect().bottom);
+        expect(gap).toBeGreaterThanOrEqual(0);
+        const started = Date.now();
+        await pressBanner(page);
+        expect(Date.now() - started).toBeLessThan(UPDATE_DEADLINE_MS);
+        // 押したのは案内で、お知らせのページは開いていない
+        expect(await openPaths()).not.toContain('/notify.html');
+        await expectFullyNew(page, nextDir, APP_DIR);
+        expect(await transactionCount(page)).toBe(count);
+        // 案内が消えたら、トーストは元の位置（CSS の top）に戻る
+        expect(await page.evaluate(() => document.getElementById('toast').style.top)).toBe('');
+    });
 
     test('UPD-010: 開いたままの画面に戻る（visibilitychange で表示）と更新を確かめ、バナーが出る', async () => {
         const page = await installVersion(APP_DIR);

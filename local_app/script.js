@@ -2993,6 +2993,25 @@ function showUpdateBanner() {
         banner.hidden = false;
         banner.classList.add('visible');
     }
+    placeToast();
+}
+
+/** 更新のバナーとトーストの間をあける幅（px） */
+const TOAST_GAP_BELOW_BANNER_PX = 8;
+
+/**
+ * 更新のバナーが出ている間は、トーストをバナーの下へずらす。
+ * トーストはバナーより上に重なり、上端の位置もバナーと重なるので、そのままだと「更新する」を覆う。
+ * お知らせのトーストは自動で消えず、押すとお知らせを開いてトーストを閉じるだけなので、
+ * バナーを押したつもりで読み直さなかった（smrm の本番 2026-12-07 と同じ形）。バナーが隠れていれば CSS の位置に戻す
+ */
+function placeToast() {
+    const toast = document.getElementById('toast');
+    const banner = document.getElementById('update-banner');
+    if (!toast || !banner) return;
+    toast.style.top = banner.hidden
+        ? ''
+        : `${Math.ceil(banner.getBoundingClientRect().bottom) + TOAST_GAP_BELOW_BANNER_PX}px`;
 }
 
 function applyUpdate() {
@@ -3434,6 +3453,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     const updateBanner = document.getElementById('update-banner');
     if (updateBanner) {
         updateBanner.addEventListener('click', applyUpdate);
+        // 画面の幅で文言が折り返してバナーの高さが変わったら、トーストの位置を合わせ直す
+        if (typeof ResizeObserver === 'function') {
+            new ResizeObserver(() => placeToast()).observe(updateBanner);
+        }
     }
 
     const checkUpdateBtn = document.getElementById('check-update-btn');
