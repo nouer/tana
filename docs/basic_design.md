@@ -766,11 +766,13 @@ PWA としてインストール可能な条件:
 
 | ヘッダー | 値 |
 |---------|-----|
-| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'` |
+| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'` |
 | `X-Content-Type-Options` | `nosniff` |
 | `Referrer-Policy` | `no-referrer` |
 | `X-Frame-Options` | `DENY` |
 | `Permissions-Policy` | `camera=(self), microphone=(), geolocation=()` |
+
+`style-src` は `'self'` だけ（2026-12-07 に `'unsafe-inline'` を外した）。HTML の `style` 属性・`<style>` 要素・JS で組み立てる `style="…"`・`setAttribute('style', …)` は使わず、`style.css`（アプリ）・`docs.css`（`scripts/md-to-html.py` が書き出す。manual・promotion・usecases_showcase）・`notify.css`（お知らせ）のクラスで書く。JS からの `el.style.xxx = …`（CSSOM）は CSP に当たらないので使ってよい。カメラの読み取りのため `media-src 'self' blob:`・`img-src 'self' data: blob:` は保つ
 
 ### 7.3 ビルドコマンド
 

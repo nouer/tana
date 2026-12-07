@@ -1673,7 +1673,8 @@ function renderActiveCount(count) {
     let html = '<div class="count-header">'
         + '<h3>棚卸実施中 - ' + esc(count.countDate) + '</h3>'
         + '<div class="count-progress">'
-        + '<div class="progress-bar"><div class="progress-fill" style="width:' + progress + '%"></div></div>'
+        // 幅は描いた後に CSSOM で入れる（style 属性は CSP の style-src 'self' で止まる）
+        + '<div class="progress-bar"><div class="progress-fill"></div></div>'
         + '<span>' + countedCount + ' / ' + totalCount + ' 完了 (' + progress + '%)</span>'
         + '</div>'
         + '</div>'
@@ -1692,6 +1693,8 @@ function renderActiveCount(count) {
         + '</div>';
 
     container.innerHTML = html;
+    const fill = container.querySelector('.progress-fill');
+    if (fill) fill.style.width = progress + '%';
     fillPhotos(container, photoById);
 }
 

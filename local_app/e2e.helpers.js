@@ -397,4 +397,25 @@ function createHelpers(page, baseUrl) {
     };
 }
 
-module.exports = { createHelpers };
+/**
+ * CSP の違反を集める。ページを開く（goto）前に呼ぶ。
+ * - securitypolicyviolation: ページの中で受け、exposeFunction で Node へ送る（画面の移動・再読み込みをまたいで集める）
+ * - コンソールの「Refused to …」: イベントが出ない種類の拒否も拾う
+ * 戻り値の take() は、それまでに集めた違反を返して空にする。size() は今の件数（わざと起こす違反の到着を待つとき）。テストは afterEach で take() が空であることを確かめる
+ * @param {import('puppeteer').Page} page
+ */
+async function watchCsp(page) {
+    const seen = [];
+    await page.exposeFunction('__tanaReportCsp', (line) => { seen.push(line); });
+    await page.evaluateOnNewDocument(() => {
+        document.addEventListener('securitypolicyviolation', (e) => {
+            window.__tanaReportCsp(`${location.pathname} ${e.violatedDirective} ${e.blockedURI} ${e.sourceFile || ''}:${e.lineNumber || ''} ${e.sample || ''}`);
+        });
+    });
+    page.on('console', (msg) => {
+        if (/Refused to /.test(msg.text())) seen.push('console: ' + msg.text());
+    });
+    return { take: () => seen.splice(0), size: () => seen.length };
+}
+
+module.exports = { createHelpers, watchCsp };

@@ -6,7 +6,7 @@
 const puppeteer = require('puppeteer');
 const fs = require('fs');
 const childProcess = require('child_process');
-const { createHelpers } = require('./e2e.helpers');
+const { createHelpers, watchCsp } = require('./e2e.helpers');
 
 const isE2E = !!process.env.E2E_APP_IP;
 const describeE2E = isE2E ? describe : describe.skip;
@@ -18,6 +18,11 @@ describeE2E('Tana E2E Tests', () => {
     let browser;
     let page;
     let baseUrl;
+    /** CSP の違反の集め役（watchCsp）。どのテストでも1件でも出たら、そのテストを落とす */
+    let csp = null;
+    afterEach(() => {
+        if (csp) expect(csp.take()).toEqual([]);
+    });
     const pageErrors = [];
     let testCount = 0;
 
@@ -99,6 +104,8 @@ describeE2E('Tana E2E Tests', () => {
         const context = await browser.createIncognitoBrowserContext();
         page = await context.newPage();
         page.setDefaultTimeout(20000);
+        // CSP の違反を全テストで集める（afterEach で1件でもあれば落とす）
+        csp = await watchCsp(page);
         // お知らせなどで開いた別のタブは閉じる（開いたままにすると後のテストの資源を食う）
         browser.on('targetcreated', async (target) => {
             if (target.type() !== 'page') return;

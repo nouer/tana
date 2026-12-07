@@ -35,6 +35,7 @@ E2E の共通の作法:
 - ページは隠しのコンテキストで開く。既定のコンテキストでは https への自動昇格で読み込みが終わらないことがある
 - テストどうしの順序に頼らない。`e2e.test.js` の各テストは、使うデータ（商品・取引・完了済みの棚卸など）を自分で用意する。`e2e.workflow.test.js` はユースケースの流れを追うので、同じ describe の中でだけ前の手順の結果を使う
 - 固定の時間を待たない。読み込み・保存の終わりは `waitIdle()`（`<html data-busy>` が 0。`script.js` の `trackBusy` が数える）、画面の変化は `waitForSelector`・`waitForFunction`、保存はトーストの文言か DB の値で待つ。固定の待ちを残すのは「何も起きないこと」を確かめるときと、接続の再試行の間隔だけで、1か所ずつ理由をコメントする
+- CSP の違反は全テストで集める（`e2e.helpers.js` の `watchCsp`）。`securitypolicyviolation` を `exposeFunction` で Node へ送り（画面の移動をまたいで集まる）、コンソールの「Refused to …」も拾う。どのファイルも `afterEach` で1件でもあれば、そのテストを落とす。E2E の配信（nginx）は本番（vercel.json）と同じ CSP を返す（SEC-004）
 - 保存の確認は `waitForSuccessToast`（印より後に出た成功のトーストだけを通す）か、保存された値で行う。「何かトーストが出た」だけでは確かめない
 - エクスポートはボタンを押してダウンロードされたファイルを読み、インポートはファイル選択と確認の OK、全削除は2段の確認を画面で行う（`exportViaUI`・`importViaUI`・`deleteAllViaUI`）
 
@@ -619,6 +620,7 @@ E2E の共通の作法:
 | SEC-001 | 細工した JSON（XSS 9経路）のインポートは拒否され、DB は変わらない | 画面のインポートで検証エラーになり、4ストアの中身がインポート前と同じ |
 | SEC-002 | 既に DB にある細工したデータでも、どの画面でもスクリプトが動かない | DB に直接入れた値を全タブで描画しても、スクリプトが実行されない |
 | SEC-003 | どの画面にもインラインのイベント属性が無く、CSP の違反も出ない | `on*` 属性が DOM に無く、CSP の違反が報告されない |
+| CSP-001 | style-src は self だけで、どの画面でも CSP の違反が出ない | nginx・vercel.json の CSP に `unsafe-inline` が無い。配信する HTML（`/`・manual・promotion・usecases_showcase・notify）に `style` 属性・`<style>` が無く、script.js に style 属性を組み立てる文字列が無い。全タブ・サブタブ・商品の詳細/編集/新規・削除の確認・棚卸履歴の詳細・進行中の棚卸（進み具合の棒の幅は CSSOM で入る）・テンキー・スキャン・更新のバナー・トースト・印刷（ダッシュボード・レポート）・文書のページを開いて、違反が0件 |
 | SEC-004 | nginx のヘッダーが vercel.json と一致し、テストのファイルは配信しない | 応答ヘッダーが vercel.json と同じ。`*.test.js`・`*.spec.js`・`e2e.helpers.js`・`test-fixtures/` は配信されない |
 | SEC-005 | 在庫設定の既定の取引種別が壊れていても入出庫の画面は壊れない（V2） | `normalizeInventorySettings` で既定の入庫に戻る |
 | SEC-006 | URL の tab に知らない値を入れてもダッシュボードを出す | `TAB_NAMES` に無い値はダッシュボード |

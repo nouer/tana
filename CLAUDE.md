@@ -17,6 +17,8 @@ tana/
 │   ├── sample_data.json       # サンプルデータ
 │   ├── manual.html            # ユーザーマニュアル（ビルド時生成）
 │   ├── notify.html            # 通知ページ
+│   ├── notify.css             # 通知ページのスタイル（CSP のため外のファイル）
+│   ├── docs.css               # manual・promotion・usecases_showcase のスタイル（md-to-html.py が書き出す）
 │   ├── promotion.html         # プロモーションページ
 │   ├── usecases_showcase.html # ユースケースショーケース（ビルド時生成）
 │   ├── tana.calc.test.js      # ユニットテスト（Jest）
@@ -24,6 +26,7 @@ tana/
 │   ├── e2e.workflow.test.js   # ワークフローE2Eテスト（Puppeteer）
 │   ├── e2e.helpers.js         # E2Eテストヘルパー
 │   ├── security.e2e.test.js   # セキュリティ・不具合修正のE2E（テストごとに新しいコンテキスト）
+│   ├── update.e2e.test.js     # 古い版→新しい版のアップデートのE2E（過去の版を配信して同じプロファイルで移る）
 │   ├── test-fixtures/         # テストの素材（改修前の sw.js など。配信しない）
 │   ├── vercel.json            # 本番（Vercel）の配信ヘッダーとテストファイルの転送
 │   ├── .vercelignore          # テスト類を本番の配信から外す
@@ -52,11 +55,14 @@ tana/
 │   ├── generate-icons.sh      # SVG→PNGアイコン生成
 │   ├── generate_version.sh    # version.js 生成
 │   ├── test.sh                # 全テストの入口（段ごとに期限・CI もこれを使う）
+│   ├── prepare_old_versions.sh # アップデートの E2E が配る過去の版を git から取り出す（test.sh の段）
 │   ├── test_isolation.sh      # test.sh を並行に2つ起こしてもプロジェクト・サブネットが重ならないかの検査（test.sh の1段目）
 │   └── md-to-html.py          # Markdown→HTMLコンバーター
 ├── tools/                     # 開発補助ツール
 │   ├── generate_sample_data.js  # サンプルデータ生成
-│   └── take_screenshots.js    # マニュアル等の画面写真 docs/images/*.png を撮り直す（Puppeteer＋手元のChrome）
+│   ├── take_screenshots.js    # マニュアル等の画面写真 docs/images/*.png を撮り直す（Puppeteer＋手元のChrome）
+│   ├── visual_snapshots.js    # 主要な画面を 375・1280 で撮る（見た目を変えない書き換えの前後比較用）
+│   └── visual_diff.js         # 2組の写真を画素で比べる（pixelmatch）
 ├── tasks/
 │   ├── lessons.md             # バグパターン集
 │   └── walkthrough-results/   # 画面ウォークスルー結果
@@ -112,7 +118,7 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 
 ## テスト用イメージの版の更新
 
-`Dockerfile`（`nginx:alpine`）・`Dockerfile.test`（`node:22-bookworm-slim`）の FROM はタグに digest を添えて固定し、CI の `actions/checkout` もコミット SHA で固定している（行末のコメントが版）。テストのブラウザは Chrome for Testing の版（`Dockerfile.test` の `CHROME_VERSION`、いまは Stable 158.0.8127.107）を `@puppeteer/browsers` で入れて固定する。
+`Dockerfile`（`nginx:alpine`）・`Dockerfile.test`（`node:22-bookworm-slim`）の FROM はタグに digest を添えて固定し、CI の `actions/checkout` もコミット SHA で固定している（行末のコメントが版）。テストのブラウザは Chrome for Testing の版（`Dockerfile.test` の `CHROME_VERSION`、いまは Stable 158.0.8127.107）を `@puppeteer/browsers` で入れて固定する。puppeteer は 21.11.0 のまま（158 で全テストが通る）。Chrome 158 を想定した puppeteer 25・26 は ESM だけの配布で、Jest 29 の `require` では読めないため上げていない。上げるときは E2E を ESM（`--experimental-vm-modules`）にする必要がある。
 
 - **イメージを上げる**: `docker buildx imagetools inspect node:22-bookworm-slim`（`nginx:alpine` も同じ）で出た一覧の先頭の `Digest: sha256:…` を FROM の `@` の後ろへ書き換える
 - **Chrome を上げる**: https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json の Stable の版を `CHROME_VERSION` に書く。puppeteer がその版で動くかを `scripts/test.sh` で確かめ、動かなければ puppeteer を上げて `npm install` で package-lock も更新する（puppeteer の各版が想定する Chrome は puppeteer-core の `revisions` に書いてある）
@@ -123,7 +129,7 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 
 - **Cache-first + network fallback**: fetch 時にキャッシュを優先、ミス時にネットワークへフォールバック
 - **キャッシュしないもの**: クエリ付きの URL（お知らせの確認 `?_t=` など）・`/notify.html`・`/sample_data.json`。古いキャッシュの削除は `tana-` で始まるものだけ
-- **Precache**: インストール時に `PRECACHE_ASSETS` の全アセットをキャッシュ
+- **Precache**: インストール時に `PRECACHE_ASSETS` の全アセット（`docs.css` を含む）をキャッシュ。`notify.css` は `notify.html` と同じくネットワークだけ
 - **SKIP_WAITING**: クライアントからの `SKIP_WAITING` メッセージで `skipWaiting()` を実行。`clients.claim()` は activate イベントで実行（別ハンドラ）
 - **SPA offline fallback**: ドキュメントリクエストがキャッシュ・ネットワーク両方で失敗 → キャッシュ済み `/index.html` にフォールバック
 - **更新検知**: `generate_version.sh` が `CACHE_NAME` をバージョン+タイムスタンプで更新 → ブラウザが新 SW を検知
@@ -134,6 +140,8 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 - `script.js` にUI操作・DB操作を集約
 - 外部ライブラリ追加禁止（html5-qrcodeのみ例外、ローカル同梱）
 - HTML特殊文字は必ず `escapeHtml()` でエスケープ
+- CSP は `style-src 'self'`（`unsafe-inline` なし）。`style` 属性・`<style>` 要素・JS で組み立てる `style="…"`・`setAttribute('style', …)` は書かない。見た目は `style.css` のクラスで、JS から変えるときは `el.style.xxx = …`（CSSOM）を使う。manual・promotion・usecases_showcase のスタイルは `scripts/md-to-html.py` の `CSS_STYLES`（`docs.css` に書き出す）、お知らせは `notify.css`
+- 見た目を変えないはずの書き換えは、前後で `tools/visual_snapshots.js` で撮り `tools/visual_diff.js` で画素を比べる（使い方はファイルの頭）
 
 ## コミットメッセージ
 

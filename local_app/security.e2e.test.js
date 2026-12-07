@@ -11,6 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const { watchCsp } = require('./e2e.helpers');
 
 const isE2E = !!(process.env.E2E_APP_IP || process.env.E2E_APP_HOST);
 const describeE2E = isE2E ? describe : describe.skip;
@@ -112,9 +113,14 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         try { fs.rmSync(TMP_DIR, { recursive: true, force: true }); } catch (e) { /* 無視 */ }
     });
 
+    /** CSP の違反の集め役（ページごと）。どのテストでも1件でも出たら、そのテストを落とす */
+    let cspWatchers = [];
     afterEach(async () => {
+        const violations = cspWatchers.flatMap(w => w.take());
+        cspWatchers = [];
         if (context) await context.close().catch(e => console.warn('context.close:', e.message));
         context = null;
+        expect(violations).toEqual([]);
     });
 
     /**
@@ -133,6 +139,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             .catch(async () => { await sleep(500); return browser.createIncognitoBrowserContext(); });
         page = await context.newPage();
         page.setDefaultTimeout(20000);
+        cspWatchers.push(await watchCsp(page));
         await page.setViewport({ width: 1280, height: 900 });
         pageErrors = [];
         page.on('pageerror', e => pageErrors.push(e.message));
@@ -415,6 +422,79 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             .flatMap(el => [...el.attributes].filter(a => /^on/i.test(a.name)).map(a => `${el.tagName}.${a.name}`)));
         expect(inline).toEqual([]);
         expect(await page.evaluate(() => window.__csp)).toEqual([]);
+        expect(pageErrors).toEqual([]);
+    });
+
+    test('CSP-001: style-src は self だけで、全タブ・全モーダル・印刷・配信する HTML で CSP の違反が出ない', async () => {
+        // nginx（E2E の配信）も vercel.json（本番）も、style-src に 'unsafe-inline' を持たない
+        const csp = EXPECTED_HEADERS['content-security-policy'];
+        expect(csp).toMatch(/(^|; )style-src 'self'(;|$)/);
+        expect(csp).not.toMatch(/unsafe-inline/);
+        expect((await httpGet(BASE_URL + '/')).headers['content-security-policy']).toBe(csp);
+
+        // 配信する HTML・CSS・JS に style 属性・<style> 要素・style 属性を組み立てる文字列が無い
+        const served = ['/', '/manual.html', '/promotion.html', '/usecases_showcase.html', '/notify.html'];
+        for (const p of served) {
+            const body = await new Promise((resolve, reject) => http.get(BASE_URL + p, (res) => {
+                let data = '';
+                res.setEncoding('utf8');
+                res.on('data', c => { data += c; });
+                res.on('end', () => resolve(data));
+            }).on('error', reject));
+            expect([p, /<style[\s>]/i.test(body), /\sstyle\s*=/i.test(body)]).toEqual([p, false, false]);
+        }
+        const scriptJs = fs.readFileSync(path.join(__dirname, 'script.js'), 'utf-8');
+        expect(scriptJs).not.toMatch(/style=\\?["']|setAttribute\(\s*['"]style['"]|\.style\.cssText/);
+
+        // 画面を全部開く（各タブ・サブタブ・モーダル・トースト・更新のバナー・印刷）。違反は afterEach の集め役が見る
+        await openFreshPage({ fakeScanner: true });
+        await visitAllScreens();
+        await clickTab('products');
+        await page.waitForFunction(() => document.querySelectorAll('.product-card').length > 0, { polling: 100 });
+        await click('.product-card');
+        await waitIdle();
+        await click('#product-detail-edit-btn');
+        await waitIdle();
+        expect(await page.$eval('#product-form-overlay', el => el.hidden)).toBe(false);
+        await click('#product-form-overlay .overlay-close-btn');
+        await click('#add-product-btn');
+        await waitIdle();
+        await click('#product-form-overlay .overlay-close-btn');
+        await click('.product-card');
+        await waitIdle();
+        await click('#product-detail-delete-btn');
+        await waitDialog();
+        await click('#confirm-cancel-btn');
+        await clickTab('inventory');
+        await click('.count-history-item');
+        await waitIdle();
+        expect(await page.$eval('#count-history-detail-overlay', el => el.hidden)).toBe(false);
+        await click('#close-count-history-detail');
+        await click('#start-count-btn');
+        await waitIdle();
+        await page.waitForSelector('#active-count-section .count-item');
+        // 棚卸の進み具合の棒は、幅を CSSOM で入れる（style 属性を組み立てない）
+        expect(await page.$eval('#active-count-section .progress-fill', el => el.style.width)).toBe('0%');
+        await click('#active-count-section .count-item');
+        await numpadOpened();
+        await click('#numpad-cancel-btn');
+        await openScannerBy('#product-scan-fab');
+        await click('#scan-close-btn');
+        await page.evaluate(() => { showUpdateBanner(); showToast('確認', 'success'); });
+        expect(await page.$eval('#toast', el => getComputedStyle(el).display)).toBe('block');
+        for (const tab of ['dashboard', 'reports']) {
+            await clickTab(tab);
+            await waitIdle();
+            await page.emulateMediaType('print');
+            await page.pdf({ format: 'A4' });
+            await page.emulateMediaType(null);
+        }
+        // 配信する文書のページ
+        for (const p of ['/manual.html', '/promotion.html', '/usecases_showcase.html']) {
+            await page.goto(BASE_URL + p, { waitUntil: 'networkidle0' });
+            // 外のスタイルシートが効いている（文字の色が既定の黒でない＝docs.css が読めた）
+            expect(await page.evaluate(() => document.styleSheets.length)).toBeGreaterThan(0);
+        }
         expect(pageErrors).toEqual([]);
     });
 
@@ -1223,10 +1303,15 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         });
         await new Promise(r => proxy.listen(0, '127.0.0.1', r));
         const origin = `http://127.0.0.1:${proxy.address().port}`;
-        const swContext = await browser.createIncognitoBrowserContext();
+        // 作成に1回失敗したときの作り直し（openFreshPage と同じ。この環境の Chrome はコンテキストの作成が時々
+        // 「Session with given id not found」で失敗する。待つのは条件ではなく再試行の間隔）
+        const swContext = await browser.createIncognitoBrowserContext()
+            .catch(async () => { await sleep(500); return browser.createIncognitoBrowserContext(); });
         try {
             const p = await swContext.newPage();
             p.setDefaultTimeout(30000);
+            // このページも CSP の違反を集める（末尾でわざと起こす inline script の違反だけを確かめて消す）
+            const pCsp = await watchCsp(p);
             await p.evaluateOnNewDocument(() => { window.open = () => null; });
             await p.goto(origin + '/', { waitUntil: 'domcontentloaded' });
             await p.waitForFunction(() => window.appReady === true, { polling: 100 });
@@ -1250,6 +1335,8 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             const newResponse = await p.reload({ waitUntil: 'domcontentloaded' });
             expect(newResponse.fromServiceWorker()).toBe(true);
             expect(newResponse.headers()['content-security-policy']).toBe(EXPECTED_HEADERS['content-security-policy']);
+            // ここまで（更新・読み込み直し）に違反は無い
+            expect(pCsp.take()).toEqual([]);
             // 画面の中に入れた script も動かない（CSP が効いている）
             const inlineRan = await p.evaluate(() => {
                 window.__inline = false;
@@ -1259,6 +1346,12 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
                 return window.__inline;
             });
             expect(inlineRan).toBe(false);
+            // 違反の知らせ（イベントとコンソール）が届くのを待つ（見回りの間隔）
+            for (const deadline = Date.now() + 10000; pCsp.size() < 2 && Date.now() < deadline;) await sleep(50);
+            // 出た違反は、わざと入れた inline script のものだけ（securitypolicyviolation の1件と、コンソールの Refused の1件）
+            const seen = pCsp.take();
+            expect(seen.filter(v => !v.startsWith('console:'))).toEqual([expect.stringMatching(/^\/ script-src-elem inline /)]);
+            expect(seen.filter(v => v.startsWith('console:')).every(v => /Refused to execute inline script/.test(v))).toBe(true);
         } finally {
             await swContext.close().catch(() => {});
             proxy.closeAllConnections();
@@ -1300,6 +1393,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         const openTab = async () => {
             const p = await context.newPage();
             p.setDefaultTimeout(20000);
+            cspWatchers.push(await watchCsp(p));
             await p.evaluateOnNewDocument(() => { window.open = () => null; });
             await p.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
             await p.waitForFunction(() => window.appReady === true, { polling: 100 });

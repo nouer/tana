@@ -18,6 +18,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { watchCsp } = require('./e2e.helpers');
 
 const isE2E = !!(process.env.E2E_APP_IP || process.env.E2E_APP_HOST);
 const describeE2E = isE2E ? describe : describe.skip;
@@ -137,9 +138,14 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         browser = null;
     });
 
+    /** CSP の違反の集め役（タブごと）。古い版のタブも、その版の配信の CSP の下で違反が出ないこと */
+    let cspWatchers = [];
     afterEach(async () => {
+        const violations = cspWatchers.flatMap(w => w.take());
+        cspWatchers = [];
         if (browser) await browser.close().catch(() => {});
         await server.stop();
+        expect(violations).toEqual([]);
     });
 
     /** 同じプロファイルでブラウザを起こす（閉じて起こし直すのが「アプリを閉じて開き直す」） */
@@ -160,6 +166,7 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         page.__navs = 0;
         page.on('pageerror', e => page.__errors.push(e.message));
         page.on('framenavigated', f => { if (f === page.mainFrame()) page.__navs++; });
+        cspWatchers.push(await watchCsp(page));
         await page.evaluateOnNewDocument(() => { window.open = () => null; });
         await page.goto(server.origin + '/', { waitUntil: 'domcontentloaded' });
         if (ready) await waitReady(page);

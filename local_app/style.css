@@ -2329,6 +2329,8 @@ select {
 
 /* --- 27. Toast --- */
 .toast {
+    /* 出すときは showToast が display を入れる（初めは隠す。index.html の style 属性は CSP で使えない） */
+    display: none;
     position: fixed;
     top: 16px;
     left: 50%;
@@ -2670,3 +2672,10 @@ select {
         grid-template-columns: repeat(4, 1fr);
     }
 }
+
+/* ==========================================================================
+   小さな決まりごと（index.html の style 属性の代わり。CSP の style-src 'self' では style 属性が効かない）
+   ========================================================================== */
+.u-mb-8 { margin-bottom: 8px; }
+.u-mt-8 { margin-top: 8px; }
+.file-input-hidden { display: none; }

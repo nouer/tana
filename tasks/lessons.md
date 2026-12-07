@@ -213,3 +213,9 @@
 - 原因: E2E は毎回新しいコンテキストで開くので、「前の版の SW とキャッシュと DB を持った端末」を通らない
 - 発見箇所: update.e2e.test.js を作って過去の4つの版から移したとき（第3回 共通2）
 - 予防: 過去の版を git から取り出し（scripts/prepare_old_versions.sh）、同じプロファイルで「古い版を入れる→配信を替える→開き直す・確認を押す・2つのタブ・オフライン」を常設の E2E で回す（UPD-000〜012）。新旧が混ざっていないかは、SW から受け取るアセットの中身のハッシュで見る。DB の版・SW の振る舞いを変えたら、古い版の一覧に変更前の版を足す
+
+### P36: CSP に 'unsafe-inline' を残したまま、style 属性・<style> を書き足していく
+- 症状: `style-src 'self' 'unsafe-inline'` のため、index.html の `style="…"`・JS で組み立てる `style="width:…"`・生成した文書の `<style>` が通っていた。外すと、トーストの初期の非表示・設定の余白・棚卸の進み具合の棒・マニュアルなど4つの文書の見た目がすべて崩れる
+- 原因: 書く側に「style 属性を使わない」決まりが無く、E2E も CSP の違反を一部の画面（SEC-003）でしか見ていなかった
+- 発見箇所: index.html の6か所・renderActiveCount の進み具合・md-to-html.py の HTML_TEMPLATE・notify.html（第3回 共通3）
+- 予防: CSP は `style-src 'self'`。見た目はクラス（style.css・docs.css・notify.css）で、JS からは CSSOM（`el.style.x = …`）で変える。全 E2E が `watchCsp` で違反を集め、1件でもあれば落とす。CSP-001 が配信する HTML と script.js に style 属性・<style> が無いことを文字列で見る。書き換えの前後は `tools/visual_snapshots.js`・`tools/visual_diff.js` で画素を比べる（今回は 56 枚すべて差なし）。テストの側で `<style>` を差し込む（`addStyleTag`）のも違反になるので、構築したスタイルシート（`adoptedStyleSheets`）で入れる

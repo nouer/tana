@@ -53,7 +53,7 @@
 <body>
 
   <!-- Toast notification -->
-  <div id="toast" class="toast" style="display:none">
+  <div id="toast" class="toast">
     <span id="toast-text"></span>
     <button id="toast-close" class="toast-close">&times;</button>
   </div>
@@ -503,14 +503,14 @@
       <!-- Data management -->
       <section class="card settings-section">
         <h3>データ管理</h3>
-        <p id="setting-data-counts" class="form-hint" style="margin-bottom: 8px;"></p>
+        <p id="setting-data-counts" class="form-hint u-mb-8"></p>
         <div class="data-actions">
           <button type="button" id="export-data-btn" class="secondary-btn">エクスポート</button>
           <label class="secondary-btn import-label">
             インポート
-            <input type="file" id="import-file" accept=".json" style="display:none">
+            <input type="file" id="import-file" accept=".json" class="file-input-hidden">
           </label>
-          <p id="setting-last-export" class="form-hint" style="margin-top: 8px;"></p>
+          <p id="setting-last-export" class="form-hint u-mt-8"></p>
           <hr>
           <button type="button" id="delete-all-btn" class="danger-btn btn-sm">すべてのデータを削除</button>
         </div>
@@ -526,12 +526,12 @@
       <!-- Notification settings -->
       <section class="card settings-section">
         <h3>お知らせ</h3>
-        <p class="form-hint" style="margin-bottom: 8px;">開発元からのお知らせを確認できます。</p>
+        <p class="form-hint u-mb-8">開発元からのお知らせを確認できます。</p>
         <label class="checkbox-label">
           <input type="checkbox" id="setting-notify-enabled" checked>
           お知らせを通知する
         </label>
-        <button type="button" class="secondary-btn" id="btn-open-notification" style="margin-top: 8px;">お知らせを見る</button>
+        <button type="button" class="secondary-btn u-mt-8" id="btn-open-notification">お知らせを見る</button>
       </section>
 
       <!-- App info -->

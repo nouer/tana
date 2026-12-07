@@ -439,9 +439,7 @@ HTML_TEMPLATE = """\
     <meta property="og:description" content="{description}">
     <meta property="og:type" content="website">
     <meta property="og:locale" content="ja_JP">
-    <style>
-{css}
-    </style>
+    <link rel="stylesheet" href="/docs.css">
 </head>
 <body>
     <div class="container">
@@ -485,7 +483,6 @@ def main() -> None:
     html = HTML_TEMPLATE.format(
         title=title,
         description=description,
-        css=CSS_STYLES,
         body=indented_body,
     )
 
@@ -495,6 +492,13 @@ def main() -> None:
 
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(html)
+
+    # スタイルは外のファイルにする（CSP の style-src 'self' では <style> が効かない）。
+    # 3つの文書で同じ中身なので、出力先に docs.css として書く
+    css_path = os.path.join(out_dir or ".", "docs.css")
+    with open(css_path, "w", encoding="utf-8") as f:
+        f.write("/* manual.html・promotion.html・usecases_showcase.html のスタイル（scripts/md-to-html.py が書き出す。直接直さない） */\n")
+        f.write(CSS_STYLES.strip("\n") + "\n")
 
     print(f"[{_ENGINE}] {args.input} -> {args.output}")
 
