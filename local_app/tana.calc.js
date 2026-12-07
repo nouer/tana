@@ -335,8 +335,15 @@ function calculateStockValue(transactions) {
     if (totalReceived === 0) {
         return 0;
     }
-    var avgCost = totalCost / totalReceived;
-    return Math.round(totalQty * avgCost);
+    // 単価は小数も入る（取り込み・入庫の画面と同じ規則）ので、円に四捨五入しない（並べ替えで 0.4 と 0.1 が同じにならない）。
+    // 浮動小数の誤差（3×0.1 = 0.30000000000000004）だけを落とし、同じ金額は同じ値にする
+    return trimFloatNoise(totalQty * totalCost / totalReceived);
+}
+
+/** 浮動小数の計算の誤差を落とす（有効数字15桁に揃える。double が正しく持てる桁の範囲） */
+var FLOAT_NOISE_DIGITS = 15;
+function trimFloatNoise(n) {
+    return Number.isFinite(n) ? Number(n.toPrecision(FLOAT_NOISE_DIGITS)) : 0;
 }
 
 // ============================================================
@@ -785,17 +792,13 @@ function parseQuantityInput(str, opts) {
 }
 
 /**
- * 金額（単価）の入力。空なら null、0以上の整数（円）
+ * 取引の単価（入庫の仕入単価）の入力。商品の価格と同じ規則（取り込みの TRANSACTION_SCHEMA の unitCost と同じ
+ * 0〜MAX_AMOUNT の数。小数も可）で読む。空なら null
  * @param {*} str
  * @returns {{value: number|null}|{error: string}}
  */
 function parseAmountInput(str) {
-    var t = String(str === null || str === undefined ? '' : str).trim();
-    if (t === '') return { value: null };
-    if (!/^\d+$/.test(t)) return { error: '単価は0以上の整数（円）で入力してください' };
-    var n = Number(t);
-    if (!Number.isSafeInteger(n) || n > MAX_AMOUNT) return { error: '単価は' + MAX_AMOUNT + '円以下で入力してください' };
-    return { value: n };
+    return parsePriceInput(str, '仕入単価');
 }
 
 /**

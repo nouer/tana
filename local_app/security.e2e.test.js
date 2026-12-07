@@ -1691,6 +1691,75 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect(await priceOf('d2')).toEqual([1e-7, 0.5]);
     });
 
+    test('TXP-001: 入庫の仕入単価は商品の価格・取り込みと同じく小数を受け付け、保存・在庫金額順・書き出しと取り込みで値が変わらない', async () => {
+        await openFreshPage({ empty: true });
+        await dbPut('products', [
+            P({ id: 'w1', productCode: 'W-1', name: 'A単価0.1' }),
+            P({ id: 'w2', productCode: 'W-2', name: 'B単価0.3' }),
+            P({ id: 'w3', productCode: 'W-3', name: 'C単価0.4' }),
+            P({ id: 'w4', productCode: 'W-4', name: 'D単価0.1を3個' }),
+            P({ id: 'w5', productCode: 'W-5', name: 'E小さい単価' }),
+        ]);
+        await reload();
+
+        // 欄は小数を受け付ける形（step=any・小数のキーボード）で、小数を入れても欄として妥当
+        await clickTab('transactions');
+        await clickSubTab('transactions', 'receive');
+        expect(await page.$eval('#receive-unit-cost', el => [el.step, el.inputMode])).toEqual(['any', 'decimal']);
+        await page.$eval('#receive-unit-cost', el => { el.value = '12.345'; });
+        expect(await page.$eval('#receive-unit-cost', el => el.validity.valid)).toBe(true);
+
+        const costOf = async (productId) => (await dbAll('stock_transactions')).filter(t => t.productId === productId).map(t => t.unitCost);
+        const receive = async (productId, quantity, unitCost) => {
+            await fillTransaction('receive', { productId, quantity, unitCost });
+            await resetToast();
+            await click('#save-receive-btn');
+            await waitToast(/記録しました/);
+            await waitIdle();
+        };
+        // 画面から小数の単価で入庫できる（指数表記にしない小さい値も）
+        await receive('w1', 1, '0.1');
+        await receive('w2', 1, '0.3');
+        await receive('w3', 1, '0.4');
+        await receive('w4', 3, '0.1');
+        await receive('w5', 2, '0.0000001');
+        expect(await costOf('w1')).toEqual([0.1]);
+        expect(await costOf('w3')).toEqual([0.4]);
+        expect(await costOf('w4')).toEqual([0.1]);
+        expect(await costOf('w5')).toEqual([1e-7]);
+
+        // 取り込みで拒む値は、画面でも拒み、記録しない（負・指数表記・上限超え）
+        const before = (await dbAll('stock_transactions')).length;
+        for (const bad of ['-1', '1e3', '1000000000']) {
+            await fillTransaction('receive', { productId: 'w1', quantity: 1, unitCost: bad });
+            await resetToast();
+            await click('#save-receive-btn');
+            await waitToast(/仕入単価は0〜999999999の数/);
+            await waitIdle();
+        }
+        expect((await dbAll('stock_transactions')).length).toBe(before);
+
+        // 在庫金額順: 単価の小数を円に丸めて同じ 0 にしない（0.4 > 0.3 > 0.1）。
+        // 3×0.1 と 1×0.3 は同じ金額で、浮動小数の誤差で前後しない（同じ金額は元の並び＝ id 順のまま）
+        const valueOrder = async () => {
+            await clickTab('reports');
+            await clickSubTab('reports', 'report-stock');
+            await page.select('#stock-report-sort', 'value');
+            await waitIdle();
+            await page.waitForFunction(() => document.querySelectorAll('#stock-report-table tbody tr').length === 5, { polling: 100 });
+            return page.$$eval('#stock-report-table tbody tr', trs => trs.map(tr => tr.children[1].textContent));
+        };
+        const expected = ['C単価0.4', 'B単価0.3', 'D単価0.1を3個', 'A単価0.1', 'E小さい単価'];
+        expect(await valueOrder()).toEqual(expected);
+
+        // 書き出した形のまま取り込み直しても、単価も並びも変わらない（バックアップの往復）
+        const exported = { products: await dbAll('products'), stock_transactions: await dbAll('stock_transactions') };
+        expect(await importFile(writeTmp('txp.json', fileOf(exported)))).toMatch(/インポートが完了/);
+        expect(await costOf('w4')).toEqual([0.1]);
+        expect(await costOf('w5')).toEqual([1e-7]);
+        expect(await valueOrder()).toEqual(expected);
+    });
+
     test('BUSY-001: 商品の削除・テンキーの読み込み・ロット欄の切り替え・棚卸履歴の詳細・通知設定の保存は「描き終わった」印に入り、印だけで結果を待てる（T2）', async () => {
         await openFreshPage({ empty: true });
         await dbPut('products', [

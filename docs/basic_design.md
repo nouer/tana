@@ -261,7 +261,7 @@ v1 の一意索引では、削除済み（`isActive=false`）の商品と同じ�
 | `date` | string | Yes | 取引日（`YYYY-MM-DD` 形式の実在する日付） |
 | `lotNumber` | string | No | ロット番号（50文字以内） |
 | `expiryDate` | string | No | 使用期限（`YYYY-MM-DD` 形式の実在する日付） |
-| `unitCost` | number/null | No | 仕入単価（整数 0〜999999999。未入力は `null`） |
+| `unitCost` | number/null | No | 仕入単価（0〜999999999 の数。小数も可。未入力は `null`） |
 | `notes` | string | No | 備考（最大 1000 文字） |
 | `countId` | string | No | 棚卸調整のとき、元の棚卸の `id` |
 | `createdAt` | string | Yes | 作成日時（ISO 8601）。同じ日付の取引を処理する順に使う |
@@ -560,7 +560,7 @@ v1 の一意索引では、削除済み（`isActive=false`）の商品と同じ�
 
 | 要素 | 説明 |
 |------|------|
-| 入庫・使用・販売フォーム | `id` は `receive-form`・`use-form`・`sell-form`。数量は整数 1〜999999、単価は空なら `null`（整数 0〜999999999） |
+| 入庫・使用・販売フォーム | `id` は `receive-form`・`use-form`・`sell-form`。数量は整数 1〜999999、単価は空なら `null`（0〜999999999 の数。小数も可） |
 | 商品の選択肢 | タブを開くたびに有効な商品から作り直す |
 | 保存 | 商品がまだ有効かを書き込みと同じトランザクションで確かめる。処理中は保存ボタンを押せない。保存後はフォームを空にする |
 | 履歴 | 商品フィルターの選択肢を表示のたびに作り直す |

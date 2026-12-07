@@ -219,7 +219,7 @@ END FUNCTION
 - `transactions`: Array — 対象商品の取引履歴配列
 
 **出力**:
-- `number` — 在庫金額（円、整数に丸め）
+- `number` — 在庫金額（円。単価の小数は丸めない。浮動小数の誤差だけを有効数字15桁で落とす）
 
 **アルゴリズム**:
 ```
@@ -251,8 +251,9 @@ FUNCTION calculateStockValue(transactions)
         RETURN 0
     END IF
 
-    avgCost = totalCost / totalReceived
-    RETURN Math.round(totalQty * avgCost)
+    // 円に四捨五入しない（単価 0.4 と 0.1 の商品が同じ 0 になり、在庫金額順で前後が決まらない）。
+    // 3×0.1 = 0.30000000000000004 のような誤差だけを落とし、同じ金額は同じ値にする
+    RETURN trimFloatNoise(totalQty * totalCost / totalReceived)   // Number(x.toPrecision(15))
 END FUNCTION
 ```
 
@@ -269,8 +270,7 @@ END FUNCTION
 totalQty = 10 + 5 + (-3) = 12
 totalCost = 8,000 + 4,500 = 12,500
 totalReceived = 10 + 5 = 15
-avgCost = 12,500 / 15 = 833.333...
-在庫金額 = Math.round(12 * 833.333...) = 10,000
+在庫金額 = 12 * 12,500 / 15 = 10,000
 ```
 
 **エッジケース**:
@@ -280,6 +280,8 @@ avgCost = 12,500 / 15 = 833.333...
 | 在庫数 <= 0 | 0 | `totalQty <= 0` で return |
 | 入庫なし（use/adjust のみ） | 0 | `totalReceived === 0` で return |
 | unitCost が未設定・null | 0 | 単価 0 として数える（入庫数には含める） |
+| 単価が小数（1個 0.4・1個 0.1） | 0.4・0.1 | 丸めない。在庫金額順で 0.4 が先 |
+| 3個 × 0.1 と 1個 × 0.3 | どちらも 0.3 | 誤差（0.30000000000000004）を落とし、同じ金額にする |
 
 ---
 
@@ -1449,13 +1451,8 @@ FUNCTION parseQuantityInput(str, opts)
     RETURN {value: n}
 END FUNCTION
 
-FUNCTION parseAmountInput(str)
-    t = String(str OR '').trim()
-    IF t === '' THEN RETURN {value: null}
-    IF t が /^\d+$/ に合わない THEN エラー '単価は0以上の整数（円）で入力してください'
-    n = Number(t)
-    IF n が安全な整数でない OR n > 999999999 THEN エラー '単価は999999999円以下で入力してください'
-    RETURN {value: n}
+FUNCTION parseAmountInput(str)   // 入庫の仕入単価。商品の価格と同じ規則（取り込みの unitCost が F.num(0, 999999999)）
+    RETURN parsePriceInput(str, '仕入単価')
 END FUNCTION
 ```
 

@@ -192,7 +192,7 @@
 | 関数名 | 処理内容 | 備考 |
 |--------|---------|------|
 | `saveTransaction(type)` | 取引記録の新規作成 | `type` は `receive`/`use`/`sell` だけ。`runExclusive('save-tx-<type>')` の中で `readTransactionForm` → 在庫が負になるなら確認 → `addTransactionChecked` → `resetTransactionForm`。use/sellの数量は負数に変換して保存 |
-| `readTransactionForm(type)` | フォームを読み、保存する取引を作る | 数量は `parseQuantityInput`、単価は `parseAmountInput`。`validateTransaction` を通らなければ先頭のエラーを返す |
+| `readTransactionForm(type)` | フォームを読み、保存する取引を作る | 数量は `parseQuantityInput`、単価は `parseAmountInput`（小数も可。商品の価格の `parsePriceInput` と同じ規則）。`validateTransaction` を通らなければ先頭のエラーを返す |
 | `addTransactionChecked(tx)` | 取引を書く | `runWriteTx(['products','stock_transactions'])` の中で商品を読み、無いか `isActive === false` なら「商品が見つかりません（削除された可能性があります）」で中止。有効なら `add` |
 | `resetTransactionForm(type)` | 保存後にフォームを空にする | `<type>-form` を `reset()` し、日付を今日に戻し、ロット番号・使用期限の欄を隠す |
 | `populateProductDropdowns()` | 入庫・使用・販売の商品の選択肢 | 毎回、有効な商品を名前順に並べて作り直す（`fillProductSelect`）。選んでいた商品が消えていれば未選択に戻す |
@@ -325,8 +325,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | 取引保存時の商品選択 | productIdが空 | 「商品を選択してください」 | トースト（error） |
 | 取引保存時の数量入力 | `/^\d+$/` に合わない（`1.9`・`1e3`・負・空）、または 0 | 「数量は1以上の整数で入力してください」 | トースト（error） |
 | 取引保存時の数量入力 | 999999 を超える | 「数量は999999以下で入力してください」 | トースト（error） |
-| 取引保存時の単価入力 | 空でなく `/^\d+$/` に合わない | 「単価は0以上の整数（円）で入力してください」 | トースト（error） |
-| 取引保存時の単価入力 | 999999999 を超える | 「単価は999999999円以下で入力してください」 | トースト（error） |
+| 取引保存時の単価入力 | 空でなく `/^\d+(\.\d+)?$/` に合わない（負・指数表記 `1e3`）、または 999999999 を超える | 「仕入単価は0〜999999999の数（小数も可）で入力してください」 | トースト（error） |
 | 取引保存時の商品 | 確認の間に別のタブで削除された | 「商品が見つかりません（削除された可能性があります）」 | トースト（error） |
 | テンキー確定時 | 入力値が 999999 を超える（6桁までしか打てないので通常は起きない） | 「数量は999999以下で入力してください」 | トースト（error） |
 | 取引保存時の在庫 | 記録すると在庫が ±999999000（`MAX_STOCK`）を超える。確定の判断は `addTransactionChecked` の書き込みと同じトランザクションの中で、在庫を読み直して行う（別のタブの同時の保存で超えない） | 「在庫が上限（999999000）を超えるため記録できません（現在: N）」 | トースト（error） |
@@ -469,7 +468,7 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | receive-product | 商品 | select | required | アクティブ商品一覧。名前順ソート |
 | receive-quantity | 数量 | number | required | min=1、step=1 |
 | receive-date | 入庫日 | date | required | デフォルト: 今日 |
-| receive-unit-cost | 仕入単価 | number | - | min=0、step=1。空なら `null`。整数 0〜999999999 |
+| receive-unit-cost | 仕入単価 | number | - | min=0、step=any、inputmode=decimal。空なら `null`。商品の価格と同じ規則で、取り込み（`TRANSACTION_SCHEMA` の `unitCost`）と同じ 0〜999999999 の数（小数も可・桁の制限なし。`parseAmountInput`。負・`1e3` のような指数表記・上限超えは拒む） |
 | receive-lot-number | ロット番号 | text | - | 商品の `trackExpiry` が true の場合のみ表示 |
 | receive-expiry-date | 使用期限 | date | - | 商品の `trackExpiry` が true の場合のみ表示 |
 | receive-notes | 備考 | textarea | - | rows=2 |

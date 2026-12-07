@@ -1263,10 +1263,11 @@ describe('13. 入力の検証（B14・codex #12）', () => {
         expect(TanaCalc.parseQuantityInput('999999')).toEqual({ value: 999999 });
     });
 
-    test('UT-INP-002: 金額（単価）は空なら null、0以上の整数だけ', () => {
+    test('UT-INP-002: 金額（単価）は空なら null、0〜MAX_AMOUNT の数（小数も可。商品の価格と同じ規則）', () => {
         expect(TanaCalc.parseAmountInput('')).toEqual({ value: null });
         expect(TanaCalc.parseAmountInput('120')).toEqual({ value: 120 });
-        ['12.5', '-1', '1e3', 'x', '99999999999'].forEach(v => expect(TanaCalc.parseAmountInput(v).error).toBeTruthy());
+        expect(TanaCalc.parseAmountInput('12.5')).toEqual({ value: 12.5 });
+        ['-1', '1e3', 'x', '99999999999', '1.', '1,000'].forEach(v => expect(TanaCalc.parseAmountInput(v).error).toMatch(/^仕入単価は0〜999999999の数/));
     });
 
     test('UT-VT-011: 取引の数量は有限の安全な整数で、種別ごとの符号に合う', () => {
@@ -1636,6 +1637,71 @@ describe('商品の価格の小数（取り込みと同じ規則）', () => {
         expect(TanaCalc.formatAmount(1234.5678)).toBe('1,234.5678');
         expect(TanaCalc.formatAmount(1.5e-10)).toBe('0.00000000015');
         expect(TanaCalc.formatAmount(999999999)).toBe('999,999,999');
+    });
+});
+
+// ============================================================
+// 取引の単価の小数: 入庫の仕入単価を商品の価格・取り込み（TRANSACTION_SCHEMA の unitCost）と同じ規則にする
+// ============================================================
+describe('取引の単価の小数（取り込みと同じ規則）', () => {
+    test('UT-TXP-001: 取り込みで受け付ける単価は、入庫の画面の入力でもそのまま受け付ける（往復で値が変わらない）', () => {
+        const accepted = [0, 1, 12.5, 0.1, 0.30000000000000004, 1e-7, 1.5e-10, 123456789.123, 999999999, 98.7654321];
+        accepted.forEach(v => {
+            const imported = TanaCalc.validateImportData({
+                appName: 'tana', products: [{ id: 'p1', name: 'a', category: 'consumable' }],
+                stock_transactions: [{ id: 't1', productId: 'p1', transactionType: 'receive', quantity: 1, date: '2026-01-01', unitCost: v }],
+                inventory_counts: [],
+            });
+            expect(imported.errors).toEqual([]);
+            const shown = TanaCalc.formatPlainNumber(v);
+            expect(shown).not.toMatch(/e/i);
+            expect(TanaCalc.parseAmountInput(shown)).toEqual({ value: v });
+            expect(TanaCalc.validateTransaction({ productId: 'p1', transactionType: 'receive', quantity: 1, date: '2026-01-01', unitCost: v }).valid).toBe(true);
+        });
+        // 取り込みで拒む単価は、画面でも拒む
+        [-1, 1000000000].forEach(v => {
+            const imported = TanaCalc.validateImportData({
+                appName: 'tana', products: [{ id: 'p1', name: 'a', category: 'consumable' }],
+                stock_transactions: [{ id: 't1', productId: 'p1', transactionType: 'receive', quantity: 1, date: '2026-01-01', unitCost: v }],
+                inventory_counts: [],
+            });
+            expect(imported.errors.length).toBeGreaterThan(0);
+            expect(TanaCalc.parseAmountInput(String(v)).error).toBeTruthy();
+        });
+    });
+
+    test('UT-TXP-002: 在庫金額は小数の単価を四捨五入で潰さない（0.4・0.3・0.1 が同じ 0 にならない）', () => {
+        const value = (qty, cost) => TanaCalc.calculateStockValue([{ transactionType: 'receive', quantity: qty, unitCost: cost }]);
+        expect(value(1, 0.4)).toBe(0.4);
+        expect(value(1, 0.3)).toBe(0.3);
+        expect(value(1, 0.1)).toBe(0.1);
+        expect(value(2, 0.25)).toBe(0.5);
+        // 整数の単価はこれまでと同じ
+        expect(TanaCalc.calculateStockValue([
+            { transactionType: 'receive', quantity: 10, unitCost: 100 },
+            { transactionType: 'receive', quantity: 10, unitCost: 200 },
+            { transactionType: 'use', quantity: -5 },
+        ])).toBe(2250);
+    });
+
+    test('UT-TXP-003: 在庫金額に浮動小数の誤差を残さない（3×0.1 は 0.3。同じ金額は同じ値になる）', () => {
+        const three = TanaCalc.calculateStockValue([{ transactionType: 'receive', quantity: 3, unitCost: 0.1 }]);
+        const one = TanaCalc.calculateStockValue([{ transactionType: 'receive', quantity: 1, unitCost: 0.3 }]);
+        expect(three).toBe(0.3);
+        expect(three).toBe(one);
+        expect(TanaCalc.formatAmount(three)).toBe('0.3');
+        // 加重平均を経ても誤差を残さない: (0.1×1 + 0.2×2) / 3 × 3 = 0.5
+        expect(TanaCalc.calculateStockValue([
+            { transactionType: 'receive', quantity: 1, unitCost: 0.1 },
+            { transactionType: 'receive', quantity: 2, unitCost: 0.2 },
+        ])).toBe(0.5);
+        // 使った後の残り: 1.1×7 を 3 使って 4 残す → 4.4
+        expect(TanaCalc.calculateStockValue([
+            { transactionType: 'receive', quantity: 7, unitCost: 1.1 },
+            { transactionType: 'sell', quantity: -3 },
+        ])).toBe(4.4);
+        // 大きい値でも有限で、整数の単価なら整数
+        expect(TanaCalc.calculateStockValue([{ transactionType: 'receive', quantity: 999999, unitCost: 999999999 }])).toBe(999998999000001);
     });
 });
 
