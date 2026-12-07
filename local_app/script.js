@@ -2695,6 +2695,10 @@ function applyImport(tx, data, options, existingProducts, existingCounts, existi
     const mergedTx = new Map((existingTransactions || []).map(t => [t.id, t]));
     data.stock_transactions.forEach(t => { if (!(options.skipExisting && mergedTx.has(t.id))) mergedTx.set(t.id, t); });
     const mergedCounts = existingCounts.filter(c => !fileCountIds.has(c.id)).concat(importedCounts);
+    // 既存と合わせた数量の合計が安全な整数に収まること（足す順で在庫が変わらないように）
+    if (window.TanaCalc.quantitySumExceedsSafe([...mergedTx.values()])) {
+        throw new Error('在庫が上限を超える計算になります（数量の合計が大きすぎます）。データは変更していません');
+    }
     const unjustified = window.TanaCalc.findUnjustifiedOverLimit([...mergedTx.values()], mergedCounts);
     if (unjustified) {
         throw new Error('上限を超える棚卸の調整（' + unjustified.id + '）と、その棚卸の記録が合わなくなります。データは変更していません');

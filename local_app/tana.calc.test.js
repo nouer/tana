@@ -1716,6 +1716,20 @@ describe('上限超えの調整の根拠（T3・codex R1-1）', () => {
     });
 });
 
+describe('数量の合計が安全な整数を超えない（T3・codex R1-1 の2）', () => {
+    test('UT-OVF-005: 取引の数量の絶対値の合計が Number.MAX_SAFE_INTEGER を超える取り込みは拒否する（並べ方で在庫が変わらないように）', () => {
+        const M = Number.MAX_SAFE_INTEGER;
+        const tx = (id, q, countId) => ({ id, productId: 'p1', transactionType: 'adjust', quantity: q, date: '2026-12-01', ...(countId ? { countId } : {}) });
+        const done = (id, sys) => ({ id, countDate: '2026-12-01', status: 'completed', items: [{ productId: 'p1', productName: 'n', productCode: 'c', unit: '個', systemQuantity: sys, actualQuantity: 0, status: 'counted' }] });
+        const r = TanaCalc.validateImportData({ appName: 'tana', products: [{ id: 'p1', name: 'n', category: 'retail' }],
+            stock_transactions: [tx('a', M, 'ka'), tx('c', 2), tx('b', -M, 'kb')], inventory_counts: [done('ka', -M), done('kb', M)] });
+        expect(r.valid).toBe(false);
+        expect(r.errors.join()).toMatch(/数量の合計/);
+        expect(TanaCalc.quantitySumExceedsSafe([{ quantity: M }, { quantity: 1 }])).toBe(true);
+        expect(TanaCalc.quantitySumExceedsSafe([{ quantity: M - 1 }, { quantity: -1 }])).toBe(false);
+    });
+});
+
 describe('重複行の古い棚卸をまとめる（T4）', () => {
     const it_ = (pid, o) => ({ productId: pid, productName: pid, productCode: pid, unit: '個', systemQuantity: 3, actualQuantity: null, status: 'uncounted', ...o });
 

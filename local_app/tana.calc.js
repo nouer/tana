@@ -1126,6 +1126,21 @@ function adjustLimitError(tx, countItem) {
 }
 
 /**
+ * 取引の数量の絶対値の合計が Number.MAX_SAFE_INTEGER を超えるか。超えなければ、どの順で足しても在庫は同じ整数になる
+ * （上限超えを直す調整は大きな数を許すので、足す途中で精度を失う取り込みを止める）
+ * @param {object[]} transactions
+ * @returns {boolean}
+ */
+function quantitySumExceedsSafe(transactions) {
+    var total = 0;
+    for (var i = 0; i < (transactions || []).length; i++) {
+        total += Math.abs(Number(transactions[i].quantity) || 0);
+        if (total > Number.MAX_SAFE_INTEGER) return true;
+    }
+    return false;
+}
+
+/**
  * 取引の中で、種別の上限を超える数量なのに、それを直す根拠（完了した棚卸の上限超えの品目と差が一致）が無いものを探す。
  * 取り込みでは、既存のデータと取り込むデータを合わせた後の取引と棚卸で確かめる（棚卸だけを上書きして根拠を壊さない）
  * @param {object[]} transactions
@@ -1415,6 +1430,7 @@ function validateImportData(data, options) {
         if (!knownProductIds.has(t.productId)) return '.productId: ファイルにも既存のデータにも無い商品を指しています';
         return null;
     });
+    if (quantitySumExceedsSafe(transactions.out)) push('stock_transactions: 数量の合計が大きすぎます（' + Number.MAX_SAFE_INTEGER + ' を超えます）');
     var settings = normalizeImportSettings(data.settings, push);
 
     if (errors.length) return { valid: false, errors: errors };
@@ -1801,6 +1817,7 @@ var TanaCalcExports = {
     isStockOverflow: isStockOverflow,
     isOverflowCorrection: isOverflowCorrection,
     findUnjustifiedOverLimit: findUnjustifiedOverLimit,
+    quantitySumExceedsSafe: quantitySumExceedsSafe,
     findDuplicateCountItems: findDuplicateCountItems,
     resolveDuplicateCountItem: resolveDuplicateCountItem,
     MAX_STOCK: MAX_STOCK,
