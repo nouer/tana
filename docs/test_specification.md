@@ -17,16 +17,17 @@
 | `npm run test:unit` | ユニットだけ |
 | `npm run test:unit:tz` | `TZ=America/Los_Angeles` でユニットだけ（カバレッジなし） |
 | `docker compose run --rm tana-test` | コンテナの中で `npm test`。`tana-app` のヘルスチェックが通ってから始まる。Chrome のため `shm_size: 1gb`、`/tmp` はメモリ（tmpfs）に置く |
-| `bash scripts/test.sh` | 次の5段を順に回す。1段ごとに `TEST_TIMEOUT_SEC`（既定 900 秒）の期限を付け、超えたら止めて失敗にする。終わったら `docker compose down` で片付ける |
+| `bash scripts/test.sh` | 次の6段を順に回す。1段ごとに `TEST_TIMEOUT_SEC`（既定 900 秒）の期限を付け、超えたら止めて失敗にする。終わったら `docker compose down` で片付ける |
 | CI（`.github/workflows/test.yml`） | push と pull_request で `bash scripts/test.sh` を回す。ジョブの期限は30分 |
 
 `scripts/test.sh` の段:
 
 1. 並行実行の分離（`scripts/test_isolation.sh`）: 同じフォルダから test.sh を2つ並行して起こし、Compose のプロジェクト名・サブネットが別になり、終わったらサブネットの予約が消えることを確かめる（テストは走らせない）
-2. テスト用コンテナのビルド（`tana-test`・`tana-app`）
-3. ブラウザの版: Chrome for Testing・node・puppeteer の版をログへ出し、Chrome が `Dockerfile.test` の `CHROME_VERSION`（158.0.8127.107）でなければ止める
-4. ユニット（America/Los_Angeles）: 期限の日数はタイムゾーンでずれやすいので、UTC より西でもユニットを回す
-5. ユニット＋E2E: `e2e.test.js`・`e2e.workflow.test.js`・`security.e2e.test.js`
+2. 古い版の用意（`scripts/prepare_old_versions.sh`）: アップデートの E2E が配る過去の版を git から `local_app/test-fixtures/old-versions/` に取り出す（git では追わない・配信しない）。CI は履歴が要るので `fetch-depth: 0` で取る
+3. テスト用コンテナのビルド（`tana-test`・`tana-app`）
+4. ブラウザの版: Chrome for Testing・node・puppeteer の版をログへ出し、Chrome が `Dockerfile.test` の `CHROME_VERSION`（158.0.8127.107）でなければ止める
+5. ユニット（America/Los_Angeles）: 期限の日数はタイムゾーンでずれやすいので、UTC より西でもユニットを回す
+6. ユニット＋E2E: `e2e.test.js`・`e2e.workflow.test.js`・`security.e2e.test.js`・`update.e2e.test.js`
 
 E2E の共通の作法:
 
@@ -683,6 +684,28 @@ E2E の共通の作法:
 | GAP-003 | ダッシュボードの「棚卸開始」 | 棚卸の画面へ移り、在庫を写した進行中の棚卸が1件できる |
 | GAP-004 | ダッシュボードの登録商品数・在庫総数のカード | 商品一覧へ移る。在庫総数は、前に別のレポートを開いていても在庫一覧レポートを開く |
 | GAP-005 | 入出庫の履歴・入出庫履歴レポートの期間の絞り込み | 開始日・終了日を含む範囲だけを出す |
+
+### 4.6 アップデート（古い版→新しい版）(UPD)
+
+`update.e2e.test.js`。ほかの E2E は毎回まっさらなブラウザで動くので、前の版を入れた端末が新しい版へ移る流れをここで通す。
+テストのコンテナの中に Vercel と同じヘッダー（`Cache-Control: public, max-age=0, must-revalidate`・ETag・その版の `vercel.json` のヘッダー）で返す配信を立て、配る版を途中で替える。
+ブラウザはプロファイル（userDataDir）を残したまま閉じて開き直す。古い版は `scripts/prepare_old_versions.sh` の一覧（1つ前 ea90739・2つ前 eaceee8・第2回の改修の前 d4a17a5・2026-03-14 の 7281e8b）。
+「今の版→次の版」は、今の版を写して `CACHE_NAME`・`version.js`・主なファイルの中身を変えたものを次の版として配る。
+
+「新しい版に移りきった」は、版の表示（`APP_INFO.buildTime`・設定の Build）・画面が SW から受け取る主なアセット（`/`・`index.html`・`script.js`・`style.css`・`tana.calc.js`・`version.js`・`manual.html`）の中身のハッシュがすべて新しい版・キャッシュが新しい版の1つだけ・更新前に入れたデータが残る・バナーが消える、で見る。
+
+| ID | テスト内容 | 確かめること |
+|----|-----------|------------|
+| UPD-000 | 古い版の用意 | 3つ以上あり、無ければ落ちる（黙って飛ばさない） |
+| UPD-001 | 古い版ごと: アプリを開き直す | 古い版のまま開き、裏で新しい版が入るとバナーが出る。押すと新しい版に移りきる。再読み込みが続かない。閉じて開き直しても新しい版でバナーは出ない |
+| UPD-002 | 古い版ごと: 開いたままで「アップデートを確認」 | バナーが出て、押すと新しい版に移りきる |
+| UPD-003 | 古い版ごと: オフライン | 古い版でデータごと動き、確認は「更新の確認に失敗しました」。つながったら新しい版へ移れる |
+| UPD-004 | 2つのタブ（1つ前の版から） | 片方で更新すると、もう片方はバナーが出たまま。押せば読み込み直して新しい版になる |
+| UPD-005 | DB の版が上がる更新（v1→v2）で別のタブが古い版 | 更新したタブは待たされ、理由と解き方を出す。別のタブのバナーを押すと、更新したタブは読み込み直さずに開き、案内は消える |
+| UPD-010 | 開いたままの画面に戻る（今の版→次の版） | 画面が表示に戻ったとき（visibilitychange）に更新を確かめ、バナーが出る |
+| UPD-011 | 「アップデートを確認」（今の版→次の版） | 確かめている間はボタンを押せない。更新が無ければ「最新バージョンです」、あればバナー。確認が終わらないままにならない |
+| UPD-013 | 新しい版が入りきらない（今の版→次の版） | sw.js は取れるがプリキャッシュの1つが 500 のとき、「最新バージョンです」と言わず「更新の確認に失敗しました」。配信が直れば次の確認でバナーが出て移れる |
+| UPD-012 | 今の版→次の版: 開き直す・2つのタブ | どちらのタブも次の版に移りきり、データが残る |
 
 ### 4.5 在庫不足の判定と在庫不足アラート閾値 (LOW)
 

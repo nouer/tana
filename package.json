@@ -24,6 +24,10 @@
         "testEnvironment": "jsdom",
         "testMatch": [
           "**/tana.calc.test.js"
+        ],
+        "testPathIgnorePatterns": [
+          "/node_modules/",
+          "/test-fixtures/"
         ]
       },
       {
@@ -32,7 +36,12 @@
         "testMatch": [
           "**/e2e.test.js",
           "**/e2e.workflow.test.js",
-          "**/security.e2e.test.js"
+          "**/security.e2e.test.js",
+          "**/update.e2e.test.js"
+        ],
+        "testPathIgnorePatterns": [
+          "/node_modules/",
+          "/test-fixtures/"
         ]
       }
     ]

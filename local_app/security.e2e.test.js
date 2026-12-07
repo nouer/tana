@@ -428,7 +428,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         }
         expect(EXPECTED_HEADERS['permissions-policy']).toMatch(/camera=\(self\)/);
         expect(EXPECTED_HEADERS['content-security-policy']).toMatch(/script-src 'self'(;|$)/);
-        const testFiles = ['/e2e.test.js', '/e2e.workflow.test.js', '/e2e.helpers.js', '/tana.calc.test.js', '/security.e2e.test.js', '/test-fixtures/sw.origin-master.js'];
+        const testFiles = ['/e2e.test.js', '/e2e.workflow.test.js', '/e2e.helpers.js', '/tana.calc.test.js', '/security.e2e.test.js', '/update.e2e.test.js', '/test-fixtures/sw.origin-master.js', '/test-fixtures/old-versions/versions.json'];
         for (const p of testFiles) {
             const res = await httpGet(BASE_URL + p);
             expect([p, res.status]).toEqual([p, 404]);

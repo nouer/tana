@@ -133,6 +133,9 @@ function fillPhotos(container, photoById) {
 // 3. IndexedDB Setup
 // =============================================================================
 
+/** DB の版上げが別のタブ（古い版）に止められているときの案内 */
+const DB_BLOCKED_MESSAGE = '別のタブで古い版が開いています。そのタブを閉じるか、そのタブの「新しいバージョンが利用可能です」を押すと、ここは自動で開きます';
+
 function openDB() {
     return new Promise((resolve, reject) => {
         // v2: 商品コードの索引を「一意でない」に変えた（削除済みの商品のコードで新規登録できるように。
@@ -177,6 +180,9 @@ function openDB() {
         };
         request.onsuccess = (e) => {
             const database = e.target.result;
+            // 待たされていた案内が出たままなら消す（開けたので）
+            const toastEl = document.getElementById('toast');
+            if (toastEl && document.getElementById('toast-text').textContent === DB_BLOCKED_MESSAGE) toastEl.style.display = 'none';
             // 別のタブで新しい版が開かれたら、こちらは閉じて再読み込みを促す（相手の版上げを止めない）
             database.onversionchange = () => {
                 database.close();
@@ -185,7 +191,8 @@ function openDB() {
             resolve(database);
         };
         request.onerror = (e) => reject(e.target.error);
-        request.onblocked = () => showToast('別のタブを閉じてから再読み込みしてください', 'error');
+        // 別のタブが古い版の DB を開いたまま（版上げを止めている）。そのタブが閉じるか読み込み直すと、この要求は続きから進む
+        request.onblocked = () => showToast(DB_BLOCKED_MESSAGE, 'error');
     });
 }
 
@@ -2839,30 +2846,44 @@ function openNotificationPage() {
 // 17. PWA / Service Worker
 // =============================================================================
 
-function registerServiceWorker() {
-    if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('/sw.js').then(reg => {
-            // Bug B修正: 既にwaitingのSWがあればバナー表示
-            if (reg.waiting && navigator.serviceWorker.controller) {
-                showUpdateBanner();
-            }
+/** 画面に戻ったときに更新を確かめる間隔の下限（戻るたびに sw.js を取りに行かない） */
+const UPDATE_CHECK_MIN_INTERVAL_MS = 60 * 1000;
+let lastVisibleUpdateCheck = 0;
 
-            reg.onupdatefound = () => {
-                const newWorker = reg.installing;
-                newWorker.onstatechange = () => {
-                    if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-                        showUpdateBanner();
-                    }
-                };
-                // Bug A修正: ハンドラ設定前に状態遷移が完了していた場合のフォールバック
-                if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-                    showUpdateBanner();
-                }
-            };
-        }).catch(err => {
-            console.log('Service Worker registration failed:', err);
+/**
+ * 入っている途中の新しい Service Worker が installed になったら（＝待っている新しい版がある）バナーを出す。
+ * statechange は addEventListener で付ける（onstatechange に代入すると、checkForUpdate の待ちと上書きし合う）
+ */
+function watchInstallingWorker(worker) {
+    const onState = () => {
+        if (worker.state === 'installed' && navigator.serviceWorker.controller) showUpdateBanner();
+    };
+    worker.addEventListener('statechange', onState);
+    onState();
+}
+
+function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('/sw.js').then(reg => {
+        // 既に待っている新しい版があればバナーを出す
+        if (reg.waiting && navigator.serviceWorker.controller) {
+            showUpdateBanner();
+        }
+        reg.addEventListener('updatefound', () => {
+            if (reg.installing) watchInstallingWorker(reg.installing);
         });
-    }
+        // 開いたままの画面に戻ったとき（PWA をホーム画面から開き直す・別のタブから戻る）も更新を確かめる。
+        // ブラウザが自分で確かめるのは画面を読み込むときだけなので、開いたままだと新しい版に気づかない
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState !== 'visible') return;
+            const now = Date.now();
+            if (now - lastVisibleUpdateCheck < UPDATE_CHECK_MIN_INTERVAL_MS) return;
+            lastVisibleUpdateCheck = now;
+            reg.update().catch(() => { /* オフラインなら次に戻ったときに確かめる */ });
+        });
+    }).catch(err => {
+        console.log('Service Worker registration failed:', err);
+    });
 }
 
 function showUpdateBanner() {
@@ -2887,43 +2908,48 @@ function applyUpdate() {
     });
 }
 
-async function checkForUpdate() {
+/** 入っている途中の Service Worker が入り終わる（installed）か、失敗する（redundant）まで待ち、その状態を返す */
+function waitWorkerSettled(worker) {
+    return new Promise((resolve) => {
+        const done = () => {
+            if (worker.state !== 'installing') {
+                worker.removeEventListener('statechange', done);
+                resolve(worker.state);
+            }
+        };
+        worker.addEventListener('statechange', done);
+        done();
+    });
+}
+
+/**
+ * 設定の「アップデートを確認」。確かめている間はボタンを押せない（data-busy にも入る）。
+ * 待っている新しい版があればバナーで知らせ（トーストは上端でバナーに重なるので出さない）、無ければ「最新バージョンです」
+ */
+function checkForUpdate() {
     if (!('serviceWorker' in navigator)) {
         showToast('このブラウザはService Workerに対応していません', 'warning');
-        return;
+        return Promise.resolve();
     }
-    try {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (!reg) {
-            showToast('最新バージョンです', 'success');
-            return;
-        }
-        if (reg.waiting) {
-            showUpdateBanner();
-            return;
-        }
-        await reg.update();
-        if (reg.waiting) {
-            showUpdateBanner();
-            return;
-        }
-        if (reg.installing) {
-            await new Promise((resolve) => {
-                reg.installing.onstatechange = function() {
-                    if (this.state === 'installed' || this.state === 'redundant') {
-                        resolve();
-                    }
-                };
-            });
-            if (reg.waiting) {
+    return runExclusive('check-update', async () => {
+        try {
+            const reg = await navigator.serviceWorker.getRegistration();
+            if (reg && !reg.waiting) {
+                await reg.update();
+                // 新しい版が入りきらなかった（プリキャッシュの取得に失敗して捨てられた）なら、最新とは言わず失敗を知らせる
+                if (reg.installing && await waitWorkerSettled(reg.installing) === 'redundant') {
+                    throw new Error('新しい版の Service Worker が入りませんでした');
+                }
+            }
+            if (reg && reg.waiting && navigator.serviceWorker.controller) {
                 showUpdateBanner();
                 return;
             }
+            showToast('最新バージョンです', 'success');
+        } catch (err) {
+            showToast('更新の確認に失敗しました', 'error');
         }
-        showToast('最新バージョンです', 'success');
-    } catch (err) {
-        showToast('更新の確認に失敗しました', 'error');
-    }
+    }, document.getElementById('check-update-btn'));
 }
 
 // =============================================================================

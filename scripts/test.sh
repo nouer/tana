@@ -103,6 +103,8 @@ step() {
 
 # 同じフォルダから並行して起こしても、プロジェクト・サブネットが重ならないこと（テスト自体は走らせない）
 step "並行実行の分離" bash scripts/test_isolation.sh
+# アップデートの E2E（update.e2e.test.js）が配信する古い版を git から取り出す
+step "古い版の用意" bash scripts/prepare_old_versions.sh
 step "テスト用コンテナのビルド" docker compose build tana-test tana-app
 # どの版で回したかをログへ残し、Dockerfile.test で指定した Chrome for Testing の版でなければ止める
 step "ブラウザの版" docker compose run --rm --no-deps tana-test bash -c \
@@ -110,5 +112,5 @@ step "ブラウザの版" docker compose run --rm --no-deps tana-test bash -c \
    case "$v" in *" $CHROME_VERSION"*) ;; *) echo "Chrome の版が $CHROME_VERSION ではない: $v" >&2; exit 1;; esac'
 # 期限の日数はタイムゾーンでずれやすいので、UTC より西（ロサンゼルス）でもユニットを回す
 step "ユニット（America/Los_Angeles）" docker compose run --rm -e TZ=America/Los_Angeles tana-test npx jest --selectProjects unit --coverage=false
-# ユニット（tana.calc.test.js）＋ E2E（e2e.test.js・e2e.workflow.test.js・security.e2e.test.js）
+# ユニット（tana.calc.test.js）＋ E2E（e2e.test.js・e2e.workflow.test.js・security.e2e.test.js・update.e2e.test.js）
 step "ユニット＋E2E" docker compose run --rm tana-test npm test

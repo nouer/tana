@@ -819,7 +819,9 @@ script.js 内のUI操作時に行われる追加バリデーション:
 | バージョン | `app-version` | `window.APP_INFO.version` の値（例: 「v1.0.0」） |
 | ビルド日時 | `app-build-time` | `window.APP_INFO.buildTime` の値 |
 
-- 「アップデートを確認」ボタン: Service Worker の更新を確認
+- 「アップデートを確認」ボタン: Service Worker の更新を確認（`checkForUpdate`）。確かめている間はボタンを押せない（`runExclusive`・data-busy に入る）。入っている途中の新しい版は入り終わるまで待ち（`statechange` は `addEventListener` で待つ）、待っている新しい版があればバナーで知らせ、無ければ「最新バージョンです」、取りに行けない・新しい版が入りきらない（プリキャッシュの失敗で redundant）ときは「更新の確認に失敗しました」
+- 開いたままの画面が表示に戻ったとき（`visibilitychange`）も更新を確かめる（間隔は `UPDATE_CHECK_MIN_INTERVAL_MS` = 60 秒以上）。ブラウザが自分で確かめるのは画面を読み込むときだけなので、PWA を開いたまま使うと新しい版に気づかなかった
+- DB の版上げが別のタブ（古い版）に止められているときは、`DB_BLOCKED_MESSAGE`（そのタブを閉じるか、そのタブのバナーを押すと自動で開く）を出し、開けたら消す
 - 「ユーザーマニュアル」ボタン（`settings-manual-link`）: `/manual.html` を別タブで開く
 
 ---

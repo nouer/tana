@@ -10,6 +10,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # アップデートの E2E が過去の版（scripts/prepare_old_versions.sh）を git から取り出すため、履歴をすべて取る
+          fetch-depth: 0
       - name: ユニット＋E2E（docker compose）
         env:
           TEST_TIMEOUT_SEC: "900"
