@@ -24,7 +24,7 @@
 
 1. 並行実行の分離（`scripts/test_isolation.sh`）: 同じフォルダから test.sh を2つ並行して起こし、Compose のプロジェクト名・サブネットが別になり、終わったらサブネットの予約が消えることを確かめる（テストは走らせない）
 2. テスト用コンテナのビルド（`tana-test`・`tana-app`）
-3. ブラウザの版: chromium と node の版をログへ出す（apk の chromium は版を固定していないため、どの版で回したかを残す）
+3. ブラウザの版: Chrome for Testing・node・puppeteer の版をログへ出し、Chrome が `Dockerfile.test` の `CHROME_VERSION`（158.0.8127.107）でなければ止める
 4. ユニット（America/Los_Angeles）: 期限の日数はタイムゾーンでずれやすいので、UTC より西でもユニットを回す
 5. ユニット＋E2E: `e2e.test.js`・`e2e.workflow.test.js`・`security.e2e.test.js`
 

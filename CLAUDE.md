@@ -112,7 +112,12 @@ bash scripts/build-docs.sh                # local_app/docs-images と各 HTML �
 
 ## テスト用イメージの版の更新
 
-`Dockerfile`（`nginx:alpine`）・`Dockerfile.test`（`node:18-alpine`）の FROM はタグに digest を添えて固定し、CI の `actions/checkout` もコミット SHA で固定している（行末のコメントが版）。上げるときは、`docker pull nginx:alpine` などで新しいイメージを取り、`docker image inspect --format '{{index .RepoDigests 0}}' nginx:alpine` で出た `sha256:…` を FROM の `@` の後ろへ書き換える。actions は `gh api repos/actions/checkout/git/ref/tags/<版>` の `object.sha` に替え、コメントの版も直す。書き換えたら `bash scripts/test.sh` を通してからコミットする。apk のパッケージ（chromium など）は版を固定しない（alpine の倉庫が古い版を消すため）。代わりに `scripts/test.sh` の「ブラウザの版」の段がログへ chromium と node の版を出す。
+`Dockerfile`（`nginx:alpine`）・`Dockerfile.test`（`node:22-bookworm-slim`）の FROM はタグに digest を添えて固定し、CI の `actions/checkout` もコミット SHA で固定している（行末のコメントが版）。テストのブラウザは Chrome for Testing の版（`Dockerfile.test` の `CHROME_VERSION`、いまは Stable 158.0.8127.107）を `@puppeteer/browsers` で入れて固定する。
+
+- **イメージを上げる**: `docker buildx imagetools inspect node:22-bookworm-slim`（`nginx:alpine` も同じ）で出た一覧の先頭の `Digest: sha256:…` を FROM の `@` の後ろへ書き換える
+- **Chrome を上げる**: https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json の Stable の版を `CHROME_VERSION` に書く。puppeteer がその版で動くかを `scripts/test.sh` で確かめ、動かなければ puppeteer を上げて `npm install` で package-lock も更新する（puppeteer の各版が想定する Chrome は puppeteer-core の `revisions` に書いてある）
+- **actions**: `gh api repos/actions/checkout/git/ref/tags/<版>` の `object.sha` に替え、コメントの版も直す
+- 書き換えたら `bash scripts/test.sh` を通してからコミットする。「ブラウザの版」の段が Chrome・node・puppeteer の版をログへ出し、Chrome が `CHROME_VERSION` と違えば止まる
 
 ## Service Worker キャッシュ戦略
 

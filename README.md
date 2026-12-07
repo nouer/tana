@@ -41,7 +41,7 @@
 | データストア | IndexedDB |
 | PWA | Service Worker + Web App Manifest |
 | バーコード | html5-qrcode (ローカル同梱) |
-| テスト | Jest + Puppeteer |
+| テスト | Jest + Puppeteer（Chrome for Testing 158.0.8127.107・Node 22） |
 | サーバー | Docker + nginx:alpine |
 
 ---
@@ -82,6 +82,8 @@ docker compose run --rm tana-test
 ```bash
 bash scripts/test.sh
 ```
+
+テスト用イメージは Node 22（`node:22-bookworm-slim`）で、ブラウザは Chrome for Testing 158.0.8127.107 に固定しています。版の上げ方は `CLAUDE.md` の「テスト用イメージの版の更新」にあります。
 
 ---
 
