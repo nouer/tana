@@ -38,6 +38,8 @@ let scanCallback = null;
 let confirmResolve = null;
 let _pendingNotificationHash = null;
 let _toastTimer = null;
+/** お知らせのトーストを押したときの処理（付いている間だけ）。別のトーストに置き換える・閉じるときは detachNotificationClick で外す */
+let _notificationClickHandler = null;
 let scanSoundEnabled = true;
 let defaultTransactionType = 'receive';
 /** 在庫設定の期限アラート日数（商品に日数が無いときに使う） */
@@ -310,7 +312,18 @@ async function saveSetting(key, value) {
 // 6. Toast Notifications
 // =============================================================================
 
+/**
+ * お知らせのトーストの「押すとお知らせを開く」処理を外す。本文を押したときしか外していなかったので、タブの切り替えや × で閉じた後に
+ * 出した別のトースト（保存の成功・エラー）を押すと、お知らせのページが開いて既読になり、エラーも消えた（2026-12-08。codex R1-1）
+ */
+function detachNotificationClick() {
+    if (!_notificationClickHandler) return;
+    document.getElementById('toast').removeEventListener('click', _notificationClickHandler);
+    _notificationClickHandler = null;
+}
+
 function showToast(text, type) {
+    detachNotificationClick();
     const el = document.getElementById('toast');
     document.getElementById('toast-text').textContent = text;
     el.className = 'toast ' + type;
@@ -332,11 +345,13 @@ function closeStaleToast() {
     const el = document.getElementById('toast');
     if (!el || el.style.display !== 'block' || !el.classList.contains('info')) return;
     el.style.display = 'none';
+    detachNotificationClick();
 }
 
 function initToast() {
     document.getElementById('toast-close').addEventListener('click', () => {
         document.getElementById('toast').style.display = 'none';
+        detachNotificationClick();
     });
 }
 
@@ -2931,6 +2946,7 @@ async function checkNotification() {
 }
 
 function showNotificationToast(text) {
+    detachNotificationClick();
     const el = document.getElementById('toast');
     document.getElementById('toast-text').textContent = text;
     el.className = 'toast info clickable';
@@ -2938,13 +2954,13 @@ function showNotificationToast(text) {
     el.style.display = 'block';
     clearTimeout(_toastTimer);
 
-    function onToastClick(e) {
+    _notificationClickHandler = (e) => {
         if (e.target.id === 'toast-close') return;
-        el.removeEventListener('click', onToastClick);
+        detachNotificationClick();
         el.style.display = 'none';
         openNotificationPage();
-    }
-    el.addEventListener('click', onToastClick);
+    };
+    el.addEventListener('click', _notificationClickHandler);
 }
 
 function openNotificationPage() {

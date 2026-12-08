@@ -2390,6 +2390,42 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect(await toastShown()).toBe(true);
     });
 
+    // お知らせのトーストの「押すと開く」処理は、本文を押したときしか外れていなかった。タブの切り替え（closeStaleToast）や × で閉じた後に
+    // 出した別のトースト（保存の成功・エラー）を押すと、お知らせのページが開いて既読になり、エラーも消えた（codex レビュー R1-1）
+    test.each([
+        ['タブの切り替えで閉じる', 'error', '保存に失敗しました'],
+        ['× で閉じる', 'success', '保存しました'],
+    ])('BUG-032: お知らせのトーストを%s→別のトースト（%s）の本文を押しても、お知らせは開かず既読にならない', async (how, type, text) => {
+        await openFreshPage();
+        await page.evaluate(() => {
+            window.__opened = [];
+            window.open = (url) => { window.__opened.push(String(url)); return null; };
+        });
+        const hashBefore = await page.evaluate(() => getSetting('notification_hash'));
+        await page.evaluate(() => {
+            _pendingNotificationHash = 'e2e-unread-notice';
+            showNotificationToast('開発元からのお知らせがあります。タップして確認');
+        });
+        if (how === '× で閉じる') {
+            await page.click('#toast-close');
+        } else {
+            await page.click('#main-tab-nav [data-tab="products"]');
+        }
+        expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('none');
+        await page.evaluate((t, ty) => showToast(t, ty), text, type);
+        await page.waitForFunction(() => document.getElementById('toast').getAnimations().length === 0, { polling: 50 });
+        await page.click('#toast-text');
+        // 保存の書き込み（saveSetting）が走るなら終わるまで待つ
+        await sleep(300);
+        expect(await page.evaluate(() => window.__opened)).toEqual([]);
+        expect(await page.evaluate(() => getSetting('notification_hash'))).toEqual(hashBefore);
+        if (type === 'error') {
+            // エラーは押しても消えない（× で閉じるまで残る）
+            expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('block');
+            expect(await page.$eval('#toast-text', el => el.textContent)).toBe(text);
+        }
+    });
+
     test('SVL-001: 在庫一覧の在庫金額の列（DB から計算した値・並べ替えと一致・マイナスと単価なし・スマホ幅・印刷）', async () => {
         const TanaCalc = require('./tana.calc.js');
         await openFreshPage({ empty: true });
