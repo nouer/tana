@@ -37,7 +37,12 @@ let renderedCountItemsJson = '';
 let scanCallback = null;
 let confirmResolve = null;
 let _pendingNotificationHash = null;
+/** 浮く成功の知らせ（#toast-float）を消すタイマー */
 let _toastTimer = null;
+/** 帯（#toast）に出している知らせ（{ text, type, notify }）。出ていなければ null。notify はお知らせ（押すと開く） */
+let _bandCurrent = null;
+/** 帯が空くのを待っている知らせ。帯を閉じたら先頭から出す（上書きで知らせを消さない） */
+let _bandQueue = [];
 /** お知らせのトーストを押したときの処理（付いている間だけ）。別のトーストに置き換える・閉じるときは detachNotificationClick で外す */
 let _notificationClickHandler = null;
 let scanSoundEnabled = true;
@@ -185,8 +190,7 @@ function openDB() {
         request.onsuccess = (e) => {
             const database = e.target.result;
             // 待たされていた案内が出たままなら消す（開けたので）
-            const toastEl = document.getElementById('toast');
-            if (toastEl && document.getElementById('toast-text').textContent === DB_BLOCKED_MESSAGE) toastEl.style.display = 'none';
+            dismissBandText(DB_BLOCKED_MESSAGE);
             // 別のタブで新しい版が開かれたら、こちらは閉じて再読み込みを促す（相手の版上げを止めない）
             database.onversionchange = () => {
                 database.close();
@@ -322,23 +326,98 @@ function detachNotificationClick() {
     _notificationClickHandler = null;
 }
 
+/** 浮く成功の知らせを出しておく時間（ms） */
+const FLOAT_TOAST_MS = 3000;
+
+/**
+ * 知らせを出す。error・info は .app-top の中の帯（#toast）に出し、× で閉じるまで残す。それ以外（success など短い知らせ）は
+ * 画面の下に浮かせ（#toast-float・pointer-events: none）、3秒で消す。success を帯に入れると、出るときと消えるときに
+ * 画面の中身が帯の高さぶんずれ、押そうとしたところがずれた（2026-12-08。BUG-034）
+ */
 function showToast(text, type) {
-    detachNotificationClick();
-    const el = document.getElementById('toast');
-    document.getElementById('toast-text').textContent = text;
-    el.className = 'toast ' + type;
+    if (type === 'error' || type === 'info') showBand({ text, type, notify: false });
+    else showFloatToast(text, type);
+}
+
+function showFloatToast(text, type) {
+    const el = document.getElementById('toast-float');
+    document.getElementById('toast-float-text').textContent = text;
+    el.className = 'toast-float ' + type;
     el.style.display = 'block';
     clearTimeout(_toastTimer);
-    if (type !== 'error' && type !== 'info') {
-        _toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3000);
+    _toastTimer = setTimeout(() => { el.style.display = 'none'; }, FLOAT_TOAST_MS);
+}
+
+function sameBandItem(a, b) {
+    return !!a && !!b && a.text === b.text && a.type === b.type && a.notify === b.notify;
+}
+
+/** いま帯に出ている知らせ。撮影の道具などが style で隠したときは、出ていないものとして扱う */
+function shownBand() {
+    return document.getElementById('toast').style.display === 'block' ? _bandCurrent : null;
+}
+
+/**
+ * 帯に知らせを出す。出ていた別の知らせは消さずに待ちの先頭へ回し、閉じたら出し直す。帯の要素は1つなので、以前は後から来た知らせが
+ * 前の知らせを上書きし、初回起動でサンプルの知らせとお知らせが続けて来ると片方が見られなかった（2026-12-08。BUG-033）
+ */
+function showBand(item) {
+    const current = shownBand();
+    const rest = _bandQueue.filter(q => !sameBandItem(q, item));
+    _bandQueue = current && !sameBandItem(current, item) ? [current, ...rest.filter(q => !sameBandItem(q, current))] : rest;
+    renderBand(item);
+}
+
+/** 待ちの後ろへ足す（同じ知らせは1つだけ） */
+function enqueueBand(item) {
+    if (sameBandItem(shownBand(), item) || _bandQueue.some(q => sameBandItem(q, item))) return;
+    _bandQueue = [..._bandQueue, item];
+}
+
+function renderBand(item) {
+    detachNotificationClick();
+    const el = document.getElementById('toast');
+    document.getElementById('toast-text').textContent = item.text;
+    el.className = 'toast ' + item.type + (item.notify ? ' clickable' : '');
+    // 読み上げ: error はすぐ割り込む（role="alert"）。ほかは今の読み上げが終わってから（role="status"・aria-live="polite"）
+    if (item.type === 'error') {
+        el.setAttribute('role', 'alert');
+        el.removeAttribute('aria-live');
+    } else {
+        el.setAttribute('role', 'status');
+        el.setAttribute('aria-live', 'polite');
+    }
+    el.style.display = 'block';
+    _bandCurrent = item;
+    if (item.notify) {
+        _notificationClickHandler = (e) => {
+            if (e.target.id === 'toast-close') return;
+            closeBand();
+            openNotificationPage();
+        };
+        el.addEventListener('click', _notificationClickHandler);
     }
 }
 
+/** 帯を閉じ、待っている知らせがあれば次を出す */
+function closeBand() {
+    detachNotificationClick();
+    document.getElementById('toast').style.display = 'none';
+    _bandCurrent = null;
+    const [next, ...rest] = _bandQueue;
+    _bandQueue = rest;
+    if (next) renderBand(next);
+}
+
+/** 文言が text の知らせを、帯からも待ちからも消す（出ていれば閉じて次を出す） */
+function dismissBandText(text) {
+    _bandQueue = _bandQueue.filter(q => q.text !== text);
+    const current = shownBand();
+    if (current && current.text === text) closeBand();
+}
+
 function initToast() {
-    document.getElementById('toast-close').addEventListener('click', () => {
-        document.getElementById('toast').style.display = 'none';
-        detachNotificationClick();
-    });
+    document.getElementById('toast-close').addEventListener('click', closeBand);
 }
 
 // =============================================================================
@@ -2930,21 +3009,15 @@ async function checkNotification() {
     }
 }
 
+/**
+ * お知らせ（押すと開いて既読にする）を帯に出す。帯に別の知らせ（info・error）が出ている間は待ち、その知らせを閉じたら出る。
+ * 押したときの処理は帯に出ている間だけ付ける（renderBand。外すのは detachNotificationClick）
+ */
 function showNotificationToast(text) {
-    detachNotificationClick();
-    const el = document.getElementById('toast');
-    document.getElementById('toast-text').textContent = text;
-    el.className = 'toast info clickable';
-    el.style.display = 'block';
-    clearTimeout(_toastTimer);
-
-    _notificationClickHandler = (e) => {
-        if (e.target.id === 'toast-close') return;
-        detachNotificationClick();
-        el.style.display = 'none';
-        openNotificationPage();
-    };
-    el.addEventListener('click', _notificationClickHandler);
+    const item = { text, type: 'info', notify: true };
+    const current = shownBand();
+    if (current && !sameBandItem(current, item)) enqueueBand(item);
+    else renderBand(item);
 }
 
 function openNotificationPage() {

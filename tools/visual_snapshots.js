@@ -44,7 +44,9 @@ const closeOverlays = (page) => page.evaluate(() => {
     document.querySelectorAll('.overlay').forEach(o => { o.hidden = true; });
 });
 /** トーストを消す（出る時刻が撮影ごとに違うので、写さない） */
-const hideToast = (page) => page.evaluate(() => { const t = document.getElementById('toast'); if (t) t.style.display = 'none'; });
+const hideToast = (page) => page.evaluate(() => {
+    for (const id of ['toast', 'toast-float']) { const t = document.getElementById(id); if (t) t.style.display = 'none'; }
+});
 
 /** 撮る画面。名前 → 開く手順。どれも「アプリを開いてダッシュボードにいる」状態から始める */
 const APP_SCREENS = {

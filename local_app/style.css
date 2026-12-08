@@ -2400,6 +2400,30 @@ select {
 .toast.clickable { cursor: pointer; }
 .toast.clickable:hover { filter: brightness(0.95); }
 
+/* 短い成功の知らせ（success など）。3秒で消えるので帯に入れると出るときと消えるときに中身がずれる。画面の下に浮かせ、
+   pointer-events: none で下のボタンを押す邪魔をしない（2026-12-08。BUG-034） */
+.toast-float {
+    display: none;
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 10000;
+    max-width: calc(100vw - 32px);
+    width: max-content;
+    padding: 10px 16px;
+    border-radius: 8px;
+    font-size: 14px;
+    line-height: 1.5;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    pointer-events: none;
+    background: var(--success-bg);
+    color: var(--success);
+    border: 1px solid #86efac;
+    animation: toast-in 0.2s ease;
+}
+.toast-float.warning { background: #fffbeb; color: #92400e; border-color: #fcd34d; }
+
 /* --- 28. Photo --- */
 .photo-section {
     /* Container for photo input elements */
@@ -2485,6 +2509,7 @@ select {
     #app-info,
     #update-banner,
     #toast,
+    #toast-float,
     .overlay:not(.active),
     #scan-overlay,
     #numpad-overlay,

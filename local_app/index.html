@@ -52,6 +52,11 @@
 </head>
 <body>
 
+  <!-- 短い成功の知らせ（success など。画面の下に浮かせ、押す操作は下へ通す。中身をずらさない） -->
+  <div id="toast-float" class="toast-float" role="status" aria-live="polite">
+    <span id="toast-float-text"></span>
+  </div>
+
   <!-- Scroll to top button -->
   <button id="scroll-top-btn" class="scroll-top-btn" type="button" aria-label="ページ上部へ戻る" title="トップへ戻る">▲</button>
 
@@ -82,8 +87,8 @@
     <button type="button" class="tab-btn" data-tab="settings"><span class="tab-icon">&#x2699;</span>設定</button>
   </nav>
 
-  <!-- Toast notification（タブの並びの下に流れの中の帯として出す。出ている間は枠が伸びて中身が下へずれる） -->
-  <div id="toast" class="toast">
+  <!-- Toast notification（info・error・お知らせ。タブの並びの下に流れの中の帯として出す。出ている間は枠が伸びて中身が下へずれる） -->
+  <div id="toast" class="toast" role="status" aria-live="polite">
     <span id="toast-text"></span>
     <button id="toast-close" class="toast-close">&times;</button>
   </div>

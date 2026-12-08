@@ -709,6 +709,7 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
             await waitIdle();
             const disabledWhileChecking = await page.evaluate(() => {
                 document.getElementById('toast-text').textContent = '';
+                document.getElementById('toast-float-text').textContent = '';
                 const btn = document.getElementById('check-update-btn');
                 btn.click();
                 return btn.disabled;
@@ -716,7 +717,8 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
             expect(disabledWhileChecking).toBe(true);
             await waitIdle();
             expect(await page.$eval('#check-update-btn', el => el.disabled)).toBe(false);
-            return page.$eval('#toast-text', el => el.textContent);
+            // 「最新バージョンです」は成功の知らせなので画面の下に浮く（#toast-float）。失敗は帯（#toast）
+            return page.evaluate(() => (document.getElementById('toast-float-text').textContent || document.getElementById('toast-text').textContent));
         };
         expect(await check()).toBe('最新バージョンです');
         expect(await bannerVisible(page)).toBe(false);

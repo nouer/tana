@@ -21,9 +21,8 @@ function createHelpers(page, baseUrl) {
     function installToastCounter() {
         if (window.__toastState) return;
         window.__toastState = { id: Math.random().toString(36).slice(2), seq: 0, text: '', type: '' };
-        const start = () => {
-            const toast = document.getElementById('toast');
-            const text = document.getElementById('toast-text');
+        // 帯（#toast: info・error）と、画面の下に浮く成功の知らせ（#toast-float: success など）の両方を数える
+        const watch = (toast, text) => {
             if (!toast || !text) return;
             const bump = () => {
                 if (toast.style.display === 'block' && text.textContent) {
@@ -34,6 +33,10 @@ function createHelpers(page, baseUrl) {
             };
             new MutationObserver(bump).observe(toast, { attributes: true, attributeFilter: ['style', 'class'] });
             new MutationObserver(bump).observe(text, { childList: true, characterData: true, subtree: true });
+        };
+        const start = () => {
+            watch(document.getElementById('toast'), document.getElementById('toast-text'));
+            watch(document.getElementById('toast-float'), document.getElementById('toast-float-text'));
         };
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
         else start();
@@ -127,12 +130,12 @@ function createHelpers(page, baseUrl) {
         }
     }
 
-    /** Toast が消えるのを待つ */
+    /** 自動で消える知らせ（画面の下に浮く #toast-float。success など）が消えるのを待つ。帯（#toast）は × で閉じるまで残る */
     async function waitForToastDismiss() {
         try {
             await page.waitForFunction(
                 () => {
-                    const toast = document.getElementById('toast');
+                    const toast = document.getElementById('toast-float');
                     return !toast || toast.style.display === 'none' || toast.style.display === '';
                 },
                 { timeout: 5000 }

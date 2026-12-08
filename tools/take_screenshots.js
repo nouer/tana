@@ -88,8 +88,11 @@ async function shot(page, names, opts = {}) {
  */
 async function hideToast(page) {
     await page.evaluate(() => {
-        const toast = document.getElementById('toast');
-        if (toast) toast.style.display = 'none';
+        // 帯（info・error・お知らせ）と、画面の下に浮く成功の知らせ
+        for (const id of ['toast', 'toast-float']) {
+            const toast = document.getElementById(id);
+            if (toast) toast.style.display = 'none';
+        }
     });
 }
 

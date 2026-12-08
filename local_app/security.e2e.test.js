@@ -222,15 +222,19 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         }, { polling: 100 }, sub);
     };
 
-    /** これから出るトーストを待つために、今のトーストの文言を消しておく */
-    const resetToast = () => page.evaluate(() => { document.getElementById('toast-text').textContent = ''; });
+    /** これから出るトーストを待つために、今のトーストの文言を消しておく（帯の #toast と、成功の知らせを浮かせる #toast-float の両方） */
+    const resetToast = () => page.evaluate(() => {
+        document.getElementById('toast-text').textContent = '';
+        document.getElementById('toast-float-text').textContent = '';
+    });
 
     const waitToast = (pattern) => page.waitForFunction(
-        (src) => new RegExp(src).test(document.getElementById('toast-text').textContent),
+        (src) => [document.getElementById('toast-text'), document.getElementById('toast-float-text')].some(el => new RegExp(src).test(el.textContent)),
         { timeout: 30000, polling: 100 }, pattern.source || pattern
     );
 
-    const toastText = () => page.$eval('#toast-text', el => el.textContent);
+    /** 出た知らせの文言（成功の知らせが出ていればそれ、無ければ帯） */
+    const toastText = () => page.evaluate(() => (document.getElementById('toast-float-text').textContent || document.getElementById('toast-text').textContent));
 
     const dialogOpen = () => page.evaluate(() => !document.getElementById('confirm-dialog').hidden);
     const waitDialog = () => page.waitForFunction(() => !document.getElementById('confirm-dialog').hidden, { polling: 50 });
@@ -297,11 +301,11 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         const input = await page.$('#import-file');
         await input.uploadFile(file);
         await page.waitForFunction(() => !document.getElementById('confirm-dialog').hidden
-            || document.getElementById('toast-text').textContent !== '', { polling: 50, timeout: 20000 });
+            || (document.getElementById('toast-float-text').textContent || document.getElementById('toast-text').textContent) !== '', { polling: 50, timeout: 20000 });
         if (await dialogOpen()) {
             if (!accept) return 'dialog';
             await click('#confirm-ok-btn');
-            await page.waitForFunction(() => document.getElementById('toast-text').textContent !== '', { polling: 50, timeout: 30000 });
+            await page.waitForFunction(() => (document.getElementById('toast-float-text').textContent || document.getElementById('toast-text').textContent) !== '', { polling: 50, timeout: 30000 });
         }
         return toastText();
     }
@@ -1405,7 +1409,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             await p.waitForFunction(() => [...document.getElementById('receive-product').options].some(o => o.value === 'cc1'), { polling: 100 });
             await p.select('#receive-product', 'cc1');
             await p.$eval('#receive-quantity', el => { el.value = '1'; });
-            await p.evaluate(() => { document.getElementById('toast-text').textContent = ''; });
+            await p.evaluate(() => { document.getElementById('toast-text').textContent = ''; document.getElementById('toast-float-text').textContent = ''; });
             return p;
         };
         const tabs = [await openTab(), await openTab()];
@@ -1429,8 +1433,8 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await holding;
         const texts = [];
         for (const p of tabs) {
-            await p.waitForFunction(() => document.getElementById('toast-text').textContent !== '', { polling: 50 });
-            texts.push(await p.$eval('#toast-text', el => el.textContent));
+            await p.waitForFunction(() => (document.getElementById('toast-float-text').textContent || document.getElementById('toast-text').textContent) !== '', { polling: 50 });
+            texts.push(await p.evaluate(() => (document.getElementById('toast-float-text').textContent || document.getElementById('toast-text').textContent)));
         }
         for (const p of tabs) await p.close();
         expect(await stockOf('cc1')).toBe(MAX_STOCK);
@@ -2071,7 +2075,7 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             running: window.__scan.running,
             detailOpen: !document.getElementById('product-detail-overlay').hidden,
             dialogOpen: !document.getElementById('confirm-dialog').hidden,
-            toast: document.getElementById('toast-text').textContent
+            toast: (document.getElementById('toast-float-text').textContent || document.getElementById('toast-text').textContent)
         }))).toEqual({ scanOpen: true, running: true, detailOpen: false, dialogOpen: false, toast: '' });
 
         // 2秒を過ぎれば、同じ JAN をもう一度読める（時計を進めて確かめる）
@@ -2419,7 +2423,10 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
             return !!got && (got === btn || btn.contains(got));
         })).toBe(true);
-        // お知らせ（押すと開く info）も、タブを切り替えても残り、既読にならない。押せば開く
+        // お知らせ（押すと開く info）も、タブを切り替えても残り、既読にならない。押せば開く。
+        // 帯に知らせが出ている間はお知らせは待つ（BUG-033）ので、長い知らせを × で閉じてから出す
+        await page.click('#toast-close');
+        expect((await toastState()).shown).toBe(false);
         const hashBefore = await page.evaluate(() => getSetting('notification_hash'));
         await page.evaluate(() => {
             window.__opened = [];
@@ -2440,19 +2447,21 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await page.click('#toast-text');
         await page.waitForFunction(() => getComputedStyle(document.getElementById('toast')).display === 'none', { polling: 50 });
         expect(await page.evaluate(() => window.__opened)).toEqual(['/notify.html']);
-        // error もタブを切り替えても残る。success は3秒で消える
+        // error もタブを切り替えても残る。success は帯に入らず（画面の下に浮く。BUG-034）3秒で消え、帯の error は残る
         await page.evaluate(() => showToast('保存に失敗しました', 'error'));
         await pressTab('products');
         expect(await toastState()).toEqual({ shown: true, text: '保存に失敗しました' });
         await page.evaluate(() => showToast('保存しました', 'success'));
-        await page.waitForFunction(() => getComputedStyle(document.getElementById('toast')).display === 'none', { polling: 100, timeout: 6000 });
+        expect(await toastState()).toEqual({ shown: true, text: '保存に失敗しました' });
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('toast-float')).display === 'none', { polling: 100, timeout: 6000 });
+        expect(await toastState()).toEqual({ shown: true, text: '保存に失敗しました' });
     });
 
     // お知らせのトーストの「押すと開く」処理は、本文を押したときしか外れていなかった。別のトーストに置き換わった後や × で閉じた後に
     // 出した別のトースト（保存の成功・エラー）を押すと、お知らせのページが開いて既読になり、エラーも消えた（codex レビュー R1-1）
     test.each([
         ['閉じずに', 'error', '保存に失敗しました'],
-        ['× で閉じてから', 'success', '保存しました'],
+        ['× で閉じてから', 'info', 'サンプルデータを読み込みました'],
     ])('BUG-032: お知らせのトーストを%s別のトースト（%s）に置き換えて本文を押しても、お知らせは開かず既読にならない', async (how, type, text) => {
         await openFreshPage();
         await page.evaluate(() => {
@@ -2460,10 +2469,15 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             window.open = (url) => { window.__opened.push(String(url)); return null; };
         });
         const hashBefore = await page.evaluate(() => getSetting('notification_hash'));
+        // 初回起動のサンプルの知らせが帯に出ている間は、お知らせは待つ（BUG-033）。先に閉じて、お知らせを帯に出す
+        await page.evaluate(() => {
+            for (let i = 0; i < 5 && document.getElementById('toast').style.display === 'block'; i++) document.getElementById('toast-close').click();
+        });
         await page.evaluate(() => {
             _pendingNotificationHash = 'e2e-unread-notice';
             showNotificationToast('開発元からのお知らせがあります。タップして確認');
         });
+        expect(await page.$eval('#toast-text', el => el.textContent)).toBe('開発元からのお知らせがあります。タップして確認');
         if (how === '× で閉じてから') {
             await page.click('#toast-close');
             expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('none');
@@ -2475,11 +2489,141 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         await sleep(300);
         expect(await page.evaluate(() => window.__opened)).toEqual([]);
         expect(await page.evaluate(() => getSetting('notification_hash'))).toEqual(hashBefore);
-        if (type === 'error') {
-            // エラーは押しても消えない（× で閉じるまで残る）
-            expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('block');
-            expect(await page.$eval('#toast-text', el => el.textContent)).toBe(text);
+        // error・info は押しても消えない（× で閉じるまで残る）
+        expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('block');
+        expect(await page.$eval('#toast-text', el => el.textContent)).toBe(text);
+    });
+
+    // 知らせの帯（#toast）は1つの要素なので、初回起動でお知らせとサンプルの知らせが続けて来ると、後から来たほうが前のほうを上書きし、
+    // お知らせは次の起動まで見られなかった。帯が出ている間に来たお知らせは待たせ、帯を閉じたら出す。帯の知らせを別の知らせが
+    // 置き換えたときも、前の知らせは待たせて、閉じたら出し直す（2026-12-08）
+    test('BUG-033: 初回起動でサンプルの知らせとお知らせが両方来ても、どちらも消えずに順に出る（× で閉じたら次が出る）', async () => {
+        await openFreshPage({ allowNotify: true });
+        await page.evaluate(() => {
+            window.__opened = [];
+            window.open = (url) => { window.__opened.push(String(url)); return null; };
+        });
+        // サンプルの読み込みとお知らせの確認の両方が終わるまで待つ（お知らせの確認は、未読なら印を _pendingNotificationHash に持つ）
+        await page.waitForFunction(async () => _pendingNotificationHash !== null && await getSetting(INITIALIZED_KEY) === true
+            && getComputedStyle(document.getElementById('toast')).display === 'block', { polling: 100 });
+        // 初回起動の印を書いた後、画面を描き直してからサンプルの知らせを出すので、少し待つ
+        await sleep(500);
+        const band = () => page.evaluate(() => ({
+            shown: getComputedStyle(document.getElementById('toast')).display === 'block',
+            text: document.getElementById('toast-text').textContent
+        }));
+        // × で閉じるたびに次の知らせが出る。出た順に集める
+        const seen = [];
+        for (let i = 0; i < 4; i++) {
+            const st = await band();
+            if (!st.shown) break;
+            seen.push(st.text);
+            if (/お知らせ/.test(st.text)) break;
+            await page.click('#toast-close');
+            await sleep(100);
         }
+        expect(seen.some(t => /サンプルデータを読み込みました/.test(t))).toBe(true);
+        expect(seen.some(t => /開発元からのお知らせがあります/.test(t))).toBe(true);
+        // 出てきたお知らせは押せば開いて既読になり、その後は何も出ない
+        await page.click('#toast-text');
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('toast')).display === 'none', { polling: 50 });
+        expect(await page.evaluate(() => window.__opened)).toEqual(['/notify.html']);
+        await page.waitForFunction(() => typeof _pendingNotificationHash !== 'undefined' && _pendingNotificationHash === null, { polling: 50 });
+        // 帯の知らせを別の知らせ（error）が置き換えても、前のお知らせは待って、error を閉じたら出る。お知らせの処理は error には付かない
+        await page.evaluate(() => {
+            _pendingNotificationHash = 'e2e-unread-notice';
+            showNotificationToast('開発元からのお知らせがあります。タップして確認');
+            showToast('保存に失敗しました', 'error');
+        });
+        expect(await band()).toEqual({ shown: true, text: '保存に失敗しました' });
+        await page.click('#toast-text');
+        expect(await band()).toEqual({ shown: true, text: '保存に失敗しました' });
+        expect(await page.evaluate(() => window.__opened)).toEqual(['/notify.html']);
+        await page.click('#toast-close');
+        expect(await band()).toEqual({ shown: true, text: '開発元からのお知らせがあります。タップして確認' });
+        // お知らせが出ている間に来たお知らせは重ねて待たせない（同じ知らせは1つ）
+        await page.evaluate(() => showNotificationToast('開発元からのお知らせがあります。タップして確認'));
+        await page.click('#toast-close');
+        expect((await band()).shown).toBe(false);
+        expect(await page.evaluate(() => window.__opened)).toEqual(['/notify.html']);
+        // error が出ている間に来たお知らせは待ち、error を閉じたら出る
+        await page.evaluate(() => {
+            showToast('保存に失敗しました', 'error');
+            showNotificationToast('開発元からのお知らせがあります。タップして確認');
+        });
+        expect(await band()).toEqual({ shown: true, text: '保存に失敗しました' });
+        await page.click('#toast-close');
+        expect(await band()).toEqual({ shown: true, text: '開発元からのお知らせがあります。タップして確認' });
+        await page.click('#toast-text');
+        expect(await page.evaluate(() => window.__opened)).toEqual(['/notify.html', '/notify.html']);
+        expect((await band()).shown).toBe(false);
+    });
+
+    // 成功の知らせ（success）は3秒で消える。帯に入れていたので、出るときと消えるときに画面の中身が帯の高さぶん上下にずれ、
+    // 押そうとしたところがずれた。success だけは画面の下に浮かせ（pointer-events: none）、中身をずらさず、下のボタンも押せるようにする
+    test.each([[375, 667], [1280, 800]])('BUG-034: 幅 %dpx・成功の知らせは画面の下に浮き、出る前・出ている間・消えた後で中身の位置が変わらず、真下の商品を押せる。帯の知らせは残る', async (width, height) => {
+        await openFreshPage({ beforeLoad: p => p.setViewport({ width, height }) });
+        await clickTab('products');
+        await page.waitForFunction(() => document.querySelectorAll('.product-card').length >= 15, { polling: 100 });
+        await page.evaluate(() => showToast('サンプルデータを読み込みました。ご自身のデータで始める場合は、設定タブの「全データ削除」からリセットできます。', 'info'));
+        const cardTops = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() =>
+            resolve([...document.querySelectorAll('.product-card')].slice(0, 3).map(c => Math.round(c.getBoundingClientRect().top)))))));
+        const before = await cardTops();
+        await page.evaluate(() => showToast('商品を登録しました', 'success'));
+        const during = await cardTops();
+        // 帯の知らせ（info）は置き換わらずに残る
+        expect(await page.evaluate(() => ({
+            band: getComputedStyle(document.getElementById('toast')).display === 'block' && document.getElementById('toast-text').textContent,
+        }))).toEqual({ band: 'サンプルデータを読み込みました。ご自身のデータで始める場合は、設定タブの「全データ削除」からリセットできます。' });
+        // 浮く知らせは画面の下半分にあり、真ん中の elementFromPoint は浮く知らせではなく、その下の商品
+        const under = await page.evaluate(() => {
+            const fl = document.getElementById('toast-float');
+            const r = fl.getBoundingClientRect();
+            const x = r.left + r.width / 2;
+            const y = r.top + r.height / 2;
+            const got = document.elementFromPoint(x, y);
+            const card = got && got.closest('.product-card');
+            return {
+                shown: getComputedStyle(fl).display === 'block',
+                text: document.getElementById('toast-float-text').textContent,
+                lowerHalf: r.top > window.innerHeight / 2 && r.bottom <= window.innerHeight,
+                onFloat: !!got && fl.contains(got),
+                card: card ? card.dataset.id : (got ? (got.id || got.className || got.tagName) : 'なし'),
+                x, y
+            };
+        });
+        expect({ shown: under.shown, text: under.text, lowerHalf: under.lowerHalf, onFloat: under.onFloat, isCard: under.card !== 'なし' })
+            .toEqual({ shown: true, text: '商品を登録しました', lowerHalf: true, onFloat: false, isCard: true });
+        // 浮く知らせの真ん中を本物のクリックで押すと、下の商品の詳細が開く
+        await page.mouse.click(under.x, under.y);
+        await page.waitForFunction(() => !document.getElementById('product-detail-overlay').hidden, { polling: 50, timeout: 5000 });
+        await page.click('#product-detail-overlay .overlay-close-btn');
+        await page.waitForFunction(() => document.getElementById('product-detail-overlay').hidden, { polling: 50 });
+        // 3秒で消える。消えた後も中身の位置は同じ
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('toast-float')).display === 'none', { polling: 100, timeout: 6000 });
+        const after = await cardTops();
+        expect({ before, during, after }).toEqual({ before, during: before, after: before });
+        // 帯の知らせはまだ残っている
+        expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('block');
+    });
+
+    // 要件定義 10.6 は、知らせを読み上げに渡すよう role と aria-live を求めていたが、付いていなかった
+    test('BUG-035: 知らせの帯は error で role="alert"、それ以外は role="status"・aria-live="polite"。浮く成功の知らせも role="status"・aria-live="polite"', async () => {
+        await openFreshPage();
+        const attrs = () => page.evaluate(() => {
+            const a = (el) => ({ role: el.getAttribute('role'), live: el.getAttribute('aria-live') });
+            return { band: a(document.getElementById('toast')), float: a(document.getElementById('toast-float')) };
+        });
+        await page.evaluate(() => showToast('保存に失敗しました', 'error'));
+        expect((await attrs()).band).toEqual({ role: 'alert', live: null });
+        await page.evaluate(() => showToast('お知らせがあります', 'info'));
+        expect((await attrs()).band).toEqual({ role: 'status', live: 'polite' });
+        await page.evaluate(() => showToast('保存に失敗しました', 'error'));
+        await page.evaluate(() => { _pendingNotificationHash = 'x'; showNotificationToast('開発元からのお知らせがあります。タップして確認'); });
+        await page.click('#toast-close');
+        expect((await attrs()).band).toEqual({ role: 'status', live: 'polite' });
+        await page.evaluate(() => showToast('保存しました', 'success'));
+        expect((await attrs()).float).toEqual({ role: 'status', live: 'polite' });
     });
 
     test('SVL-001: 在庫一覧の在庫金額の列（DB から計算した値・並べ替えと一致・マイナスと単価なし・スマホ幅・印刷）', async () => {
