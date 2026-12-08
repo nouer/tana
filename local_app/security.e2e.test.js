@@ -2626,6 +2626,124 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect((await attrs()).float).toEqual({ role: 'status', live: 'polite' });
     });
 
+    // 帯（#toast）は .app-top（z-index: 100 の重なりの文脈）の中にあるので、窓（.overlay: z-index 1500〜2000）を開いたまま出した error が
+    // 窓の後ろに隠れ、商品コードの重複・入力の検証の失敗で保存ボタンが反応しないように見えた（codex レビュー R1-1）。
+    // 窓が開いている間は、帯をいちばん手前の窓の見出しの中（見出しの無い窓は中身の先頭）に置き、閉じたら .app-top に戻す
+    /** 帯が見えるか: 帯の真ん中の elementFromPoint が帯（か中の子）で、帯がどの窓の中にあるか */
+    const bandSeen = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const toast = document.getElementById('toast');
+        const r = toast.getBoundingClientRect();
+        const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        const overlay = toast.closest('.overlay');
+        resolve({
+            shown: getComputedStyle(toast).display === 'block' && r.height > 0,
+            text: document.getElementById('toast-text').textContent,
+            hit: !!got && (got === toast || toast.contains(got)) ? 'ok' : (got ? (got.id || got.className || got.tagName) : 'なし'),
+            inViewport: r.top >= 0 && r.bottom <= window.innerHeight,
+            place: overlay ? overlay.id : (toast.closest('.app-top') ? 'app-top' : 'その他')
+        });
+    }))));
+
+    test.each([[375, 667], [1280, 800]])('BUG-036: 幅 %dpx・商品フォームを開いたまま、商品コードの重複と入力の検証の失敗の error が、フォームを閉じずに見出しの下に見える', async (width, height) => {
+        await openFreshPage({ beforeLoad: p => p.setViewport({ width, height }) });
+        await page.evaluate(() => { for (let i = 0; i < 5 && document.getElementById('toast').style.display === 'block'; i++) document.getElementById('toast-close').click(); });
+        await clickTab('products');
+        await page.waitForFunction(() => document.querySelectorAll('.product-card').length >= 15, { polling: 100 });
+        await page.click('#add-product-btn');
+        await page.waitForFunction(() => !document.getElementById('product-form-overlay').hidden && document.getElementById('product-code').value !== '', { polling: 50 });
+        // 入力の検証の失敗（商品名が空）。保存ボタンはフォームの下にあるので、そこまで流してから本物のクリックで押す
+        await page.$eval('#product-name', el => { el.value = ''; });
+        await page.$eval('#save-product-btn', el => el.scrollIntoView({ block: 'center' }));
+        await page.click('#save-product-btn');
+        await page.waitForFunction(() => document.getElementById('toast-text').textContent === '商品名は必須です', { polling: 50 });
+        const titleBottom = () => page.evaluate(() => document.querySelector('#product-form-overlay .overlay-title').getBoundingClientRect().bottom);
+        const top1 = await page.evaluate(() => document.getElementById('toast').getBoundingClientRect().top);
+        expect({ width, ...(await bandSeen()), belowTitle: top1 >= await titleBottom() - 1, formOpen: await page.evaluate(() => !document.getElementById('product-form-overlay').hidden) })
+            .toEqual({ width, shown: true, text: '商品名は必須です', hit: 'ok', inViewport: true, place: 'product-form-overlay', belowTitle: true, formOpen: true });
+        // 帯の × は押せて、閉じたら帯は消える（フォームは開いたまま）
+        await page.click('#toast-close');
+        expect((await bandSeen()).shown).toBe(false);
+        // 商品コードの重複（別のタブで同じコードが先に登録された形）
+        await page.$eval('#product-name', el => { el.value = '重複の確認'; });
+        await page.$eval('#product-code', el => { el.value = 'P-0001'; });
+        await page.$eval('#save-product-btn', el => el.scrollIntoView({ block: 'center' }));
+        await page.click('#save-product-btn');
+        await page.waitForFunction(() => document.getElementById('toast-text').textContent === 'その商品コードは既に使用されています', { polling: 50 });
+        const top2 = await page.evaluate(() => document.getElementById('toast').getBoundingClientRect().top);
+        expect({ width, ...(await bandSeen()), belowTitle: top2 >= await titleBottom() - 1, formOpen: await page.evaluate(() => !document.getElementById('product-form-overlay').hidden) })
+            .toEqual({ width, shown: true, text: 'その商品コードは既に使用されています', hit: 'ok', inViewport: true, place: 'product-form-overlay', belowTitle: true, formOpen: true });
+        // 帯は入力欄より上（最初の入力欄の上端より上に終わる。流した後でも見出しと一緒に上に止まっている）
+        await page.$eval('#product-form-overlay .overlay-content', el => { el.scrollTop = 0; });
+        expect(await page.evaluate(() => document.getElementById('toast').getBoundingClientRect().bottom
+            <= document.getElementById('product-code').getBoundingClientRect().top)).toBe(true);
+        // 窓の中でも読み上げの属性は効く
+        expect(await page.evaluate(() => document.getElementById('toast').getAttribute('role'))).toBe('alert');
+        // 成功の知らせ（下に浮く）も窓の後ろに隠れない（浮く知らせは押す操作を通すので、重なり順は押せる形に一時的にして見る）
+        await page.evaluate(() => showToast('保存しました', 'success'));
+        expect(await page.evaluate(() => {
+            const fl = document.getElementById('toast-float');
+            fl.style.pointerEvents = 'auto';
+            const r = fl.getBoundingClientRect();
+            const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            fl.style.pointerEvents = '';
+            return !!got && fl.contains(got);
+        })).toBe(true);
+        // フォームを閉じたら、帯は .app-top のタブの並びの下へ戻り、見える
+        await page.click('#product-form-overlay .overlay-close-btn');
+        await page.waitForFunction(() => document.getElementById('product-form-overlay').hidden, { polling: 50 });
+        const back = await bandSeen();
+        expect({ width, place: back.place, shown: back.shown, hit: back.hit, belowNav: await page.evaluate(() =>
+            document.getElementById('toast').getBoundingClientRect().top >= Math.floor(document.getElementById('main-tab-nav').getBoundingClientRect().bottom)) })
+            .toEqual({ width, place: 'app-top', shown: true, hit: 'ok', belowNav: true });
+    });
+
+    // 窓は全部で7つ（index.html の .overlay）。どの窓を開いていても、そこで出した error は窓の中で見え、閉じたら .app-top に戻る
+    test.each([[375, 667], [1280, 800]])('BUG-037: 幅 %dpx・どの窓を開いていても error が窓の中で見え、お知らせの順番待ちとクリックの処理も効く', async (width, height) => {
+        await openFreshPage({ beforeLoad: p => p.setViewport({ width, height }) });
+        await page.evaluate(() => {
+            for (let i = 0; i < 5 && document.getElementById('toast').style.display === 'block'; i++) document.getElementById('toast-close').click();
+            window.__opened = [];
+            window.open = (url) => { window.__opened.push(String(url)); return null; };
+        });
+        const overlays = await page.evaluate(() => [...document.querySelectorAll('.overlay')].map(o => o.id));
+        expect(overlays.sort()).toEqual(['confirm-dialog', 'count-history-detail-overlay', 'numpad-overlay', 'product-detail-overlay',
+            'product-form-overlay', 'scan-overlay', 'transaction-form-overlay']);
+        const seen = {};
+        for (const id of overlays) {
+            await page.evaluate(i => { document.getElementById(i).hidden = false; showToast('保存に失敗しました', 'error'); }, id);
+            const st = await bandSeen();
+            seen[id] = st.shown && st.hit === 'ok' && st.inViewport && st.place === id ? 'ok' : JSON.stringify(st);
+            await page.evaluate(i => { document.getElementById('toast-close').click(); document.getElementById(i).hidden = true; }, id);
+        }
+        expect({ width, ...seen }).toEqual({ width, ...Object.fromEntries(overlays.map(i => [i, 'ok'])) });
+        // 重ねて開いた窓（商品フォームの上の確認ダイアログ）では、手前の確認ダイアログの中に出る。閉じたら商品フォームへ戻る
+        await page.evaluate(() => {
+            document.getElementById('product-form-overlay').hidden = false;
+            document.getElementById('confirm-dialog').hidden = false;
+            showToast('保存に失敗しました', 'error');
+        });
+        expect((await bandSeen()).place).toBe('confirm-dialog');
+        expect((await bandSeen()).hit).toBe('ok');
+        await page.evaluate(() => { document.getElementById('confirm-dialog').hidden = true; });
+        expect((await bandSeen()).place).toBe('product-form-overlay');
+        expect((await bandSeen()).hit).toBe('ok');
+        // 窓の中でも順番待ちが効く: error が出ている間のお知らせは待ち、× で閉じたら窓の中に出て、押せば開く
+        await page.evaluate(() => {
+            _pendingNotificationHash = 'e2e-unread-notice';
+            showNotificationToast('開発元からのお知らせがあります。タップして確認');
+        });
+        expect((await bandSeen()).text).toBe('保存に失敗しました');
+        await page.click('#toast-close');
+        const notice = await bandSeen();
+        expect({ text: notice.text, hit: notice.hit, place: notice.place, role: await page.evaluate(() => document.getElementById('toast').getAttribute('role')) })
+            .toEqual({ text: '開発元からのお知らせがあります。タップして確認', hit: 'ok', place: 'product-form-overlay', role: 'status' });
+        await page.click('#toast-text');
+        expect(await page.evaluate(() => window.__opened)).toEqual(['/notify.html']);
+        expect((await bandSeen()).shown).toBe(false);
+        await page.evaluate(() => { document.getElementById('product-form-overlay').hidden = true; });
+        expect((await bandSeen()).place).toBe('app-top');
+    });
+
     test('SVL-001: 在庫一覧の在庫金額の列（DB から計算した値・並べ替えと一致・マイナスと単価なし・スマホ幅・印刷）', async () => {
         const TanaCalc = require('./tana.calc.js');
         await openFreshPage({ empty: true });

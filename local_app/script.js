@@ -376,6 +376,7 @@ function enqueueBand(item) {
 
 function renderBand(item) {
     detachNotificationClick();
+    placeBand();
     const el = document.getElementById('toast');
     document.getElementById('toast-text').textContent = item.text;
     el.className = 'toast ' + item.type + (item.notify ? ' clickable' : '');
@@ -416,8 +417,42 @@ function dismissBandText(text) {
     if (current && current.text === text) closeBand();
 }
 
+/** 窓（.overlay）の重なり順。z-index が同じなら、DOM で後ろにある窓が手前に描かれる */
+function overlayZ(overlay) {
+    return parseInt(getComputedStyle(overlay).zIndex, 10) || 0;
+}
+
+/**
+ * 帯（#toast）の置き場を決める。窓（.overlay）が開いていれば、いちばん手前の窓の見出し（.overlay-header）の中の下端、見出しの無い窓
+ * （スキャン・確認ダイアログ）は窓の中身の先頭に置く。窓が無ければ .app-top のタブの並びの下へ戻す。
+ * .app-top は z-index: 100 の重なりの文脈なので、帯をそこに置いたまま窓（z-index 1500〜2000）を開くと、窓で出した error
+ * （商品コードの重複・入力の検証の失敗・保存の失敗）が窓の後ろに隠れ、保存ボタンが反応しないように見えた（2026-12-08。codex R1-1）。
+ * 要素ごと動かすので、順番待ち・お知らせのクリックの処理・読み上げの属性はそのまま効く
+ */
+function placeBand() {
+    const toast = document.getElementById('toast');
+    if (!toast) return;
+    const open = [...document.querySelectorAll('.overlay')].filter(o => !o.hidden);
+    const front = open.reduce((best, o) => (!best || overlayZ(o) >= overlayZ(best) ? o : best), null);
+    if (!front) {
+        const appTop = document.querySelector('.app-top');
+        if (appTop.lastElementChild !== toast) appTop.appendChild(toast);
+        return;
+    }
+    const content = front.querySelector('.overlay-content') || front;
+    const header = content.querySelector(':scope > .overlay-header');
+    if (header) {
+        if (header.lastElementChild !== toast) header.appendChild(toast);
+    } else if (content.firstElementChild !== toast) {
+        content.insertBefore(toast, content.firstElementChild);
+    }
+}
+
 function initToast() {
     document.getElementById('toast-close').addEventListener('click', closeBand);
+    // 窓が開く・閉じる（hidden が変わる）たびに帯の置き場を合わせる。窓を開く・閉じる処理は場所ごとに書かれているので、1か所で見張る
+    const observer = new MutationObserver(placeBand);
+    document.querySelectorAll('.overlay').forEach(o => observer.observe(o, { attributes: true, attributeFilter: ['hidden'] }));
 }
 
 // =============================================================================

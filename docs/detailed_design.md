@@ -95,7 +95,9 @@
 | 要素ID | 帯: `toast`（テキスト: `toast-text`、閉じるボタン: `toast-close`）。浮く成功の知らせ: `toast-float`（テキスト: `toast-float-text`） |
 | 使い分け | `error`・`info`（お知らせを含む）は帯に出し、× で閉じるまで残す。`success` など短く消える知らせ（`error`・`info` 以外）は画面の下に浮かせ、3秒で消す |
 | 位置（帯） | 上に止めた枠（`.app-top`: 題名・更新バナー・タブの並び）の中、タブの並びの下に置く流れの中の帯（`position: relative`。浮かせない）。出ている間は枠の高さが増え、開いている画面の中身が下へずれるので、何も覆わない（更新バナーと同じ考え方）。枠は sticky なので、スクロールしても帯は常にタブの並びの下に見える |
-| 位置（浮く知らせ） | `position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10000`。最大幅 `calc(100vw - 32px)`。`pointer-events: none` で、真下のボタン・商品を押すと下の要素に届く。流れの外なので、出るときも消えるときも中身はずれない |
+| 位置（窓が開いている間の帯） | 窓（`.overlay`）が開いている間は、帯をいちばん手前の窓（z-index が大きい窓。同じなら DOM で後ろの窓）の見出し（`.overlay-header`）の中の下端に置く。見出しは sticky なので、フォームを下まで流して保存を押しても、帯は題名のすぐ下・入力欄より上に見える。見出しの無い窓は、確認ダイアログでは中身の先頭、スキャンでは上端（右上の閉じるボタンの左）に置く。窓を閉じると `.app-top` のタブの並びの下へ戻す（`placeBand()`。窓の `hidden` の変化を MutationObserver で見張る）。要素ごと動かすので、順番待ち・お知らせのクリックの処理・読み上げの属性はそのまま効く。`.app-top` は z-index: 100 の重なりの文脈なので、帯をそこに置いたまま窓（z-index 1500〜2000）で error を出すと窓の後ろに隠れ、保存ボタンが反応しないように見えた（2026-12-08。BUG-036・037。codex R1-1） |
+| 窓の一覧 | `product-form-overlay`（商品登録・編集）・`product-detail-overlay`（商品詳細）・`transaction-form-overlay`（取引入力。いまは開く処理が無い）・`scan-overlay`（バーコードスキャン。見出し無し）・`numpad-overlay`（数量入力）・`count-history-detail-overlay`（棚卸詳細）・`confirm-dialog`（確認ダイアログ。見出し無し）。窓を足すときは `.overlay` にすれば帯の置き場は自動で決まる |
+| 位置（浮く知らせ） | `position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10000`（窓より手前。窓を開いていても見える）。最大幅 `calc(100vw - 32px)`。`pointer-events: none` で、真下のボタン・商品を押すと下の要素に届く。流れの外なので、出るときも消えるときも中身はずれない |
 | 経緯 | 以前は `position: fixed; top: 16px; z-index: 10000` で浮かせており、題名とタブの並びに重なった（スマホ幅ではタブがほとんど押せなかった）。次に `placeToast()` でタブの並びの下へ浮かせて置いたら、開いている画面の上端（棚卸の「新規棚卸を開始」など）を覆い、タブを切り替えたらお知らせを閉じる処理（`closeStaleToast()`）を足したため、押さずにタブを変えた人は次の起動までお知らせを見られなかった。帯にして両方の処理を外した（BUG-031）。帯に success も入れると、3秒で消えるたびに中身が上下にずれたので、success だけ下に浮かせた（BUG-034。いずれも 2026-12-08） |
 | 形状 | 帯: 全幅（角丸なし）。下端に種類の色の 1px の線（`border-bottom`）。浮く知らせ: 角丸 8px・枠線 1px・影 `0 4px 12px rgba(0,0,0,0.15)` |
 | パディング | 帯: 8px 40px 8px 16px（幅 480px 以下: 6px 36px 6px 12px）。浮く知らせ: 10px 16px |

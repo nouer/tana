@@ -1642,6 +1642,37 @@ select {
     min-height: 52px;
 }
 
+.overlay-header {
+    /* 窓を開いている間は、帯（#toast）を見出しの中の下端に置く（placeBand）。題名・× の行の下に折り返す */
+    flex-wrap: wrap;
+}
+
+/* 窓の中の帯: 見出しの横の余白（16px）を打ち消して窓の幅いっぱいに出す。見出しは sticky なので、フォームを流しても見える */
+.overlay-header > .toast {
+    flex: 0 0 calc(100% + 32px);
+    margin: 0 -16px;
+}
+
+#numpad-overlay .overlay-header > .toast {
+    margin: 8px -16px -16px;
+    text-align: left;
+}
+
+/* 見出しの無い窓（スキャン・確認ダイアログ）では中身の先頭に置く。スキャンは中身を真ん中に寄せる全画面なので、帯は上端に止め、
+   右上の閉じるボタン（top 16px・幅 44px）と並べる（カメラの枠を押し下げない） */
+#scan-overlay .overlay-content > .toast {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    right: 76px;
+    z-index: 11;
+    border-radius: var(--radius);
+}
+
+.overlay-dialog > .toast {
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
 .overlay-header .overlay-title {
     font-size: 16px;
     font-weight: 700;
