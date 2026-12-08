@@ -2297,6 +2297,99 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect([withToast.title, withToast.manual, withToast.update]).toEqual(['ok', 'ok', 'ok']);
     });
 
+    // 初回起動の「サンプルデータを読み込みました」（info・自動で消えない）は、上端から 16px の固定の位置に出ていたので、
+    // 題名とタブの並び（.app-top）に重なり、スマホ幅ではタブ5つ・PC 幅では「レポート」「設定」が押せなかった
+    test.each([[375, 667], [1280, 800]])('BUG-031: 幅 %dpx・初めて開いたときのトーストが題名・タブの並び・更新の案内に重ならず、タブが押せる（スクロールしても・案内が出ても）', async (width, height) => {
+        await openFreshPage({ beforeLoad: p => p.setViewport({ width, height }) });
+        await page.waitForFunction(() => /サンプルデータを読み込みました/.test(document.getElementById('toast-text').textContent)
+            && getComputedStyle(document.getElementById('toast')).display === 'block', { polling: 100 });
+        /** トーストの矩形が .app-top の中の要素（題名・案内・タブの並び）と交わらず、各タブの真ん中がタブ自身に当たるか */
+        const check = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+            const toast = document.getElementById('toast');
+            const t = toast.getBoundingClientRect();
+            const overlaps = (el) => {
+                if (!el || el.hidden || getComputedStyle(el).display === 'none') return false;
+                const r = el.getBoundingClientRect();
+                return t.left < r.right && r.left < t.right && t.top < r.bottom && r.top < t.bottom;
+            };
+            const nav = document.getElementById('main-tab-nav');
+            const tabs = {};
+            for (const btn of nav.querySelectorAll('.tab-btn')) {
+                const b = btn.getBoundingClientRect();
+                const n = nav.getBoundingClientRect();
+                nav.scrollLeft += (b.left + b.width / 2) - (n.left + n.width / 2);
+                const r = btn.getBoundingClientRect();
+                const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                tabs[btn.dataset.tab] = !!got && (got === btn || btn.contains(got)) ? 'ok' : (got ? (got.id || got.className || got.tagName) : 'なし');
+            }
+            nav.scrollLeft = 0;
+            resolve({
+                shown: getComputedStyle(toast).display === 'block' && t.height > 0,
+                header: overlaps(document.querySelector('.app-header')),
+                banner: overlaps(document.getElementById('update-banner')),
+                nav: overlaps(nav),
+                appTop: overlaps(document.querySelector('.app-top')),
+                ...tabs
+            });
+        }))));
+        const expected = { shown: true, header: false, banner: false, nav: false, appTop: false,
+            dashboard: 'ok', products: 'ok', transactions: 'ok', inventory: 'ok', reports: 'ok', settings: 'ok' };
+        // 出るときのアニメーション（上から 12px 下りる）が終わってから測る
+        const settle = () => page.waitForFunction(() => document.getElementById('toast').getAnimations().length === 0, { polling: 50 });
+        await settle();
+        expect({ width, at: '開いた直後', ...(await check()) }).toEqual({ width, at: '開いた直後', ...expected });
+        const max = await page.evaluate(() => document.scrollingElement.scrollHeight - window.innerHeight);
+        await page.evaluate(y => window.scrollTo({ top: y, behavior: 'instant' }), max);
+        expect({ width, at: '下までスクロール', ...(await check()) }).toEqual({ width, at: '下までスクロール', ...expected });
+        await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+        // 更新の案内が出たら、トーストは案内とタブの並びの下へ動く（案内の「更新する」も押せる）
+        await page.evaluate(() => showUpdateBanner());
+        expect({ width, at: '案内が出た', ...(await check()) }).toEqual({ width, at: '案内が出た', ...expected });
+        const hit = await page.evaluate(() => {
+            const r = document.getElementById('update-btn').getBoundingClientRect();
+            return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === document.getElementById('update-btn');
+        });
+        expect(hit).toBe(true);
+        // 別のトースト（保存など）も同じ位置に出る
+        await page.evaluate(() => {
+            const banner = document.getElementById('update-banner');
+            banner.hidden = true;
+            banner.classList.remove('visible');
+            showToast('保存しました', 'success');
+        });
+        await settle();
+        expect({ width, at: '別のトースト', ...(await check()) }).toEqual({ width, at: '別のトースト', ...expected });
+        // トーストはタブの並びのすぐ下に出るので、タブを押したら前の画面の info は閉じ、次のタブの上端（「棚卸を開始」）を覆わない。
+        // error は対処が要るので残す
+        const toastShown = () => page.evaluate(() => getComputedStyle(document.getElementById('toast')).display === 'block');
+        const pressTab = async (tab) => {
+            await page.evaluate(t => {
+                const nav = document.getElementById('main-tab-nav');
+                const b = nav.querySelector(`[data-tab="${t}"]`).getBoundingClientRect();
+                const n = nav.getBoundingClientRect();
+                nav.scrollLeft += (b.left + b.width / 2) - (n.left + n.width / 2);
+            }, tab);
+            await page.click(`#main-tab-nav [data-tab="${tab}"]`);
+        };
+        await page.evaluate(() => showToast('サンプルデータを読み込みました。ご自身のデータで始める場合は、設定タブの「全データ削除」からリセットできます。', 'info'));
+        await pressTab('inventory');
+        await page.waitForFunction(() => !document.getElementById('tab-inventory').hidden, { polling: 50 });
+        expect(await toastShown()).toBe(false);
+        expect(await page.evaluate(() => {
+            const btn = document.getElementById('start-count-btn');
+            const r = btn.getBoundingClientRect();
+            const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return !!got && (got === btn || btn.contains(got));
+        })).toBe(true);
+        // お知らせ（押すと開く info）も閉じる。閉じても既読にはならない
+        await page.evaluate(() => showNotificationToast('開発元からのお知らせがあります。タップして確認'));
+        await pressTab('reports');
+        expect(await toastShown()).toBe(false);
+        await page.evaluate(() => showToast('保存に失敗しました', 'error'));
+        await pressTab('dashboard');
+        expect(await toastShown()).toBe(true);
+    });
+
     test('SVL-001: 在庫一覧の在庫金額の列（DB から計算した値・並べ替えと一致・マイナスと単価なし・スマホ幅・印刷）', async () => {
         const TanaCalc = require('./tana.calc.js');
         await openFreshPage({ empty: true });

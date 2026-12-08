@@ -123,8 +123,45 @@ function createVersionServer() {
 const HEAVY_TRANSACTIONS = 10000;
 /** 案内を押してから新しい版の画面が使えるようになるまでの期限（データの多い端末でも） */
 const UPDATE_DEADLINE_MS = 20000;
-/** 新しい Service Worker が installed から有効（activated）になるまでの期限 */
+/** 新しい Service Worker が installed から有効（activated）になるまでの期限（読み直しが止めかけの古い SW に当たらない回） */
 const ACTIVATE_DEADLINE_MS = 10000;
+/**
+ * 読み直しが止めかけの古い SW に当たった回の期限（Chrome 158 の不具合。docs/basic_design.md 6.1・tasks/lessons.md P40）。
+ * 当たると古い SW が起こし直され、その待ち時間（約30秒）が過ぎて止まるまで新しい SW は installed のまま。30秒＋余裕。
+ * Chrome 側で直ったら（起こし直しても新しい SW が期限内に有効になったら）、この期限を外して ACTIVATE_DEADLINE_MS に戻す
+ */
+const ACTIVATE_DEADLINE_STALL_MS = 45000;
+
+/**
+ * 画面を開く前に、CDP の ServiceWorker ドメインで SW の状態の移り変わりを時刻つきで記録する。
+ * 新しい SW が installed になった後、有効な古い SW が stopping →（読み直しのために）starting になったら oldRestarted
+ * （Chrome 158 の止めかけ当たり）。reloadOnOldStopping なら古い SW が stopping になった瞬間に読み直す（UPD-015 の仕掛け）
+ */
+async function watchServiceWorkers(page, { reloadOnOldStopping = false } = {}) {
+    const t0 = Date.now();
+    const watch = { trace: [], newId: null, installedAt: 0, oldStoppedAt: 0, reloadedAt: 0, oldRestarted: false };
+    const cdp = await page.target().createCDPSession();
+    cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+        for (const sw of versions) {
+            watch.trace.push(`${Date.now() - t0}ms 版${sw.versionId} ${sw.status} ${sw.runningStatus}`);
+            if (sw.status === 'installed' && watch.newId === null) {
+                watch.newId = sw.versionId;
+                watch.installedAt = Date.now();
+            }
+            const isOld = watch.newId !== null && sw.versionId !== watch.newId && sw.status === 'activated';
+            if (isOld && sw.runningStatus === 'stopping' && !watch.oldStoppedAt) {
+                watch.oldStoppedAt = Date.now();
+                if (reloadOnOldStopping) {
+                    watch.reloadedAt = Date.now();
+                    cdp.send('Page.reload').catch(() => {});
+                }
+            }
+            if (isOld && watch.oldStoppedAt && sw.runningStatus === 'starting') watch.oldRestarted = true;
+        }
+    });
+    await cdp.send('ServiceWorker.enable');
+    return { watch, cdp };
+}
 
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 const fileHash = (dir, asset) => sha(fs.readFileSync(path.join(dir, asset === '/' ? 'index.html' : asset.slice(1))));
@@ -169,9 +206,10 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
      * タブを開いてアプリの初期化まで待つ。配信には notify.html もあるので、お知らせを読んでいない端末ではお知らせのトーストが出る。
      * realOpen: false（既定）なら window.open を止める（お知らせのトーストに当たっても新しいタブを開かない）。
      * true なら実際の端末と同じく開く（開いたかをタブの一覧で見る）。
-     * onNewDocument: [関数, 引数]。画面の読み込みの最初（アプリより前）に動かす
+     * onNewDocument: [関数, 引数]。画面の読み込みの最初（アプリより前）に動かす。
+     * beforeGoto: 画面を開く前にタブへ仕掛ける処理（CDP の見張りなど）
      */
-    async function openTab({ ready = true, realOpen = false, onNewDocument = null } = {}) {
+    async function openTab({ ready = true, realOpen = false, onNewDocument = null, beforeGoto = null } = {}) {
         const page = await browser.newPage();
         page.setDefaultTimeout(30000);
         page.__errors = [];
@@ -181,6 +219,7 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         cspWatchers.push(await watchCsp(page));
         if (!realOpen) await page.evaluateOnNewDocument(() => { window.open = () => null; });
         if (onNewDocument) await page.evaluateOnNewDocument(...onNewDocument);
+        if (beforeGoto) await beforeGoto(page);
         await page.goto(server.origin + '/', { waitUntil: 'domcontentloaded' });
         if (ready) await waitReady(page);
         return page;
@@ -472,7 +511,9 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
 
     // 古い版のコードは、案内が出た瞬間（新しい SW が installed になった直後）に押すと SKIP_WAITING を送り、controllerchange で読み直す。
     // smrm では installed の瞬間の読み直しで止めかけた古い SW が起こし直され、新しい SW の有効化が約30秒止まった。
-    // tana は install で skipWaiting せず案内からの SKIP_WAITING で有効にする作りで、押した直後に読み直しても止まらないことを確かめる
+    // tana は install で skipWaiting せず案内からの SKIP_WAITING で有効にする作り。ただし Chrome 158 では、押してすぐの読み直しが
+    // 止めかけの古い SW に当たると同じく約30秒止まる（全テスト7回中2回。アプリ側では直せない）。当たったかは CDP で古い SW の
+    // stopping→starting を見て判別し、当たった回は ACTIVATE_DEADLINE_STALL_MS、当たらなかった回は ACTIVATE_DEADLINE_MS で見る
     test('UPD-007: 1つ前の版の画面が、新しい SW の installed の瞬間に案内を押しても、押してすぐ読み直しても、新しい SW が期限内に有効になる（各3回）', async () => {
         const v = oldVersions[0];
         for (const reloadToo of [false, true]) {
@@ -488,7 +529,8 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
                 await launch();
                 // 更新が始まる前（画面の読み込みの最初）に見張りを付け、新しい SW の statechange の installed を受けたその場で押す。
                 // 見張りはこのタブで1回だけ（押してすぐの読み直しの後の画面では付けない）。e2e-loads は読み込んだ画面の数
-                const page = await openTab({ ready: false, onNewDocument: [(reload) => {
+                let swWatch = null;
+                const page = await openTab({ ready: false, beforeGoto: async (p) => { ({ watch: swWatch } = await watchServiceWorkers(p)); }, onNewDocument: [(reload) => {
                     sessionStorage.setItem('e2e-loads', String(Number(sessionStorage.getItem('e2e-loads') || 0) + 1));
                     if (sessionStorage.getItem('e2e-armed')) return;
                     sessionStorage.setItem('e2e-armed', '1');
@@ -508,17 +550,20 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
                 }, reloadToo] });
                 // 押した後の読み直し（installed の瞬間に押す: controllerchange で、押してすぐ読み直す: その読み直しで）を待つ
                 await page.waitForFunction(() => (Number(sessionStorage.getItem('e2e-loads')) >= 2 && window.appReady === true)
-                    || sessionStorage.getItem('e2e-installed-at') === 'missed', { polling: 100, timeout: 60000 });
+                    || sessionStorage.getItem('e2e-installed-at') === 'missed', { polling: 100, timeout: ACTIVATE_DEADLINE_STALL_MS + 30000 });
                 expect(await page.evaluate(() => sessionStorage.getItem('e2e-installed-at'))).toMatch(/^\d+$/);
                 await page.waitForFunction(() => navigator.serviceWorker.getRegistration()
                     .then(r => !!r && !r.installing && !r.waiting && !!r.active && r.active.state === 'activated'),
-                { polling: 100, timeout: 60000 });
+                { polling: 100, timeout: ACTIVATE_DEADLINE_STALL_MS + 30000 });
                 const installedAt = await page.evaluate(() => sessionStorage.getItem('e2e-installed-at'));
                 expect(installedAt).toMatch(/^\d+$/);
                 const elapsed = Date.now() - Number(installedAt);
-                console.log(`[UPD-007] ${reloadToo ? '押してすぐ読み直す' : 'installed の瞬間に押す'} ${round + 1}回目: installed から有効まで ${elapsed}ms`);
+                // 古い SW の起こし直し（Chrome 158 の止めかけ当たり）があった回だけ STALL の期限で、無かった回は通常の期限で見る
+                const deadline = swWatch.oldRestarted ? ACTIVATE_DEADLINE_STALL_MS : ACTIVATE_DEADLINE_MS;
+                console.log(`[UPD-007] ${reloadToo ? '押してすぐ読み直す' : 'installed の瞬間に押す'} ${round + 1}回目: installed から有効まで ${elapsed}ms`
+                    + `・古い SW の起こし直し${swWatch.oldRestarted ? 'あり（期限 ' + deadline + 'ms）\n  ' + swWatch.trace.join('\n  ') : 'なし'}`);
                 expect(elapsed).toBeGreaterThan(0);
-                expect(elapsed).toBeLessThan(ACTIVATE_DEADLINE_MS);
+                expect(elapsed).toBeLessThan(deadline);
                 if (reloadToo) {
                     // 押してすぐの読み直しは、新しい SW が有効になる前なら古い SW が古い画面を返す（その画面は案内を押していないので
                     // controllerchange で読み直さない）。利用者がもう一度開けば新しい版になる
@@ -528,7 +573,76 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
                 await expectFullyNew(page, APP_DIR, v.dir);
             }
         }
-    });
+    }, 600000);
+
+    // 古い版の画面が案内を押す（SKIP_WAITING）と、Chrome は古い SW を止めてから新しい SW を有効にする。
+    // Chrome 158 では、止めかけた古い SW に読み直しが当たると、古い SW はその読み直しのために起こし直され、起こし直された古い SW の
+    // 待ち時間（約30秒）が過ぎて止まるまで、新しい SW は installed のまま有効にならない（全テストで 31,062ms。アプリ側では直せない）。
+    // 全テストの中でしか出なかった時機を、CDP（ServiceWorker ドメイン）で古い SW が stopping になった瞬間に読み直して作る。
+    // 画面の CPU も絞る（全テストと同じく混んだ状態）。当たった回も ACTIVATE_DEADLINE_STALL_MS 以内に有効になり、開き直せば完全に
+    // 新しい版になること、当たらなかった回は ACTIVATE_DEADLINE_MS 以内であることを見る。仕掛けが効いている印に、1回以上当たること
+    test('UPD-015: 1つ前の版の画面が案内を押し、止めかけた古い SW に読み直しが当たって古い SW が起こし直されても、新しい SW が STALL の期限内に有効になり、開き直せば新しい版になる（CPU を絞って最大10回・当たり3回まで）', async () => {
+        const v = oldVersions[0];
+        const CPU_THROTTLE_RATE = 4;
+        const MAX_ROUNDS = 10;
+        const WANT_HITS = 3;
+        let hits = 0;
+        for (let round = 0; round < MAX_ROUNDS && hits < WANT_HITS; round++) {
+            if (browser) await browser.close();
+            browser = null;
+            profile = fs.mkdtempSync(path.join(TMP, 'profile-'));
+            await installVersion(v.dir);
+            await browser.close();
+            browser = null;
+            server.serve(APP_DIR);
+            await launch();
+            // SW の状態の移り変わりの記録（時刻つき）。止まった回はこれを出して、何が起きていたかを見る
+            let watch = null;
+            const page = await openTab({
+                ready: false,
+                beforeGoto: async (p) => {
+                    const sw = await watchServiceWorkers(p, { reloadOnOldStopping: true });
+                    watch = sw.watch;
+                    await sw.cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU_THROTTLE_RATE });
+                },
+                // 新しい SW の statechange の installed を受けたその場で、古い版の案内の処理（applyUpdate）を呼ぶ
+                onNewDocument: [() => {
+                    if (sessionStorage.getItem('e2e-armed')) return;
+                    sessionStorage.setItem('e2e-armed', '1');
+                    navigator.serviceWorker.getRegistration().then((r) => {
+                        if (!r || r.waiting || r.installing) return;
+                        r.addEventListener('updatefound', () => {
+                            const w = r.installing;
+                            w.addEventListener('statechange', () => {
+                                if (w.state !== 'installed') return;
+                                applyUpdate();
+                            });
+                        });
+                    });
+                }],
+            });
+            // installed の時刻は CDP の記録から取る（画面は読み直しの最中のことがあり、画面の中を読むと壊れる）
+            const installedDeadline = Date.now() + 30000;
+            while (!watch.installedAt && Date.now() < installedDeadline) await new Promise(r => setTimeout(r, 100));
+            expect(watch.installedAt).toBeGreaterThan(0);
+            const activated = await page.waitForFunction(() => navigator.serviceWorker.getRegistration()
+                .then(r => !!r && !r.installing && !r.waiting && !!r.active && r.active.state === 'activated'),
+            { polling: 100, timeout: ACTIVATE_DEADLINE_STALL_MS + 5000 }).then(() => true, () => false);
+            const elapsed = Date.now() - watch.installedAt;
+            if (watch.oldRestarted) hits++;
+            const deadline = watch.oldRestarted ? ACTIVATE_DEADLINE_STALL_MS : ACTIVATE_DEADLINE_MS;
+            console.log(`[UPD-015] ${round + 1}回目: 古い SW の止めかけに読み直し${watch.reloadedAt ? 'あり' : 'なし'}・古い SW の起こし直し${watch.oldRestarted ? 'あり' : 'なし'}・installed から有効まで ${activated ? elapsed + 'ms' : '期限切れ'}（期限 ${deadline}ms）`
+                + (activated && elapsed < ACTIVATE_DEADLINE_MS ? '' : '\n  ' + watch.trace.join('\n  ')));
+            expect(watch.reloadedAt).toBeGreaterThan(0);
+            expect(activated).toBe(true);
+            expect(elapsed).toBeLessThan(deadline);
+            // 読み直しは、新しい SW が有効になる前なら古い SW が古い画面を返す。もう一度開けば完全に新しい版になる
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await waitReady(page);
+            await expectFullyNew(page, APP_DIR, v.dir);
+        }
+        expect(hits).toBeGreaterThanOrEqual(1);
+    }, 900000);
 
     // ---- 今の版 → 次の版（今の版のコードが、次の更新でどう動くか） ----
 
@@ -558,8 +672,11 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         expect(await openPaths()).not.toContain('/notify.html');
         await expectFullyNew(page, nextDir, APP_DIR);
         expect(await transactionCount(page)).toBe(count);
-        // 案内が消えたら、トーストは元の位置（CSS の top）に戻る
-        expect(await page.evaluate(() => document.getElementById('toast').style.top)).toBe('');
+        // 案内が消えたら、トーストは題名・タブの並び（.app-top）のすぐ下に戻る（placeToast。BUG-031）
+        await page.evaluate(() => showToast('保存しました', 'success'));
+        expect(await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(
+            parseFloat(document.getElementById('toast').style.top) - document.querySelector('.app-top').getBoundingClientRect().bottom))))))
+            .toBeGreaterThanOrEqual(0);
     });
 
     test('UPD-010: 開いたままの画面に戻る（visibilitychange で表示）と更新を確かめ、バナーが出る', async () => {

@@ -645,6 +645,15 @@ v1 の一意索引では、削除済み（`isActive=false`）の商品と同じ�
 
 smrm では、古い版の画面が新しい SW の installed の瞬間に読み直すと、止めかけた古い SW が起こし直され、新しい SW の有効化が古い SW の待ち時間（約30秒）まで止まった（smrm は install の中で `skipWaiting()` する作り）。tana で同じ形を確かめた（2026-12-07、Chrome 158。8f09765 の端末から次の版へ、SW の状態を CDP の `ServiceWorker.workerVersionUpdated` で時刻つきで記録）。installed の瞬間に読み直してすぐ押す・installed の瞬間に押す・押してすぐ読み直す、の3つを計16回試し、いずれも押してから約1.1秒で有効になった。tana では、この止まり方は起きなかった。sw.js は変えず、UPD-007 で期限（10秒）を見張る
 
+**Chrome 158 の制約（約30秒の停止。2026-12-08 に制約として受け入れると決めた）**
+
+- 起きること: 案内を押す（`SKIP_WAITING`）と、Chrome は古い SW を止めてから新しい SW を有効にする。古い SW が stopping の瞬間に画面の読み直しが当たると、古い SW がその読み直しのために起こし直され、「すぐ止める」の印（`needs_to_be_terminated_asap_`）が消えて待ち時間が既定の約30秒に戻る。その間、新しい SW は installed のまま有効にならない
+- 再現の条件: 押してから数ミリ秒以内の読み直しが、古い SW の stopping に重なったときだけ。全テストでは UPD-007 の「押してすぐ読み直す」で7回中2回（installed から有効まで 31,062ms）。CDP で stopping の瞬間に読み直すと 11 回中 7 回で再現する（UPD-015）。通常の流し（UPD-007 を単独で）では 60 回以上起きない
+- アプリ側では直せない: 2回目からの `skipWaiting()` は最初の保留の後は積まれるだけで印を付け直さない（Chrome 158 のソース）。待機中の新しい SW から呼び直す直しも、記録で効かなかった。Chromium の main では起こし直した後にも印を付け直すよう直っているが、158 には入っていない
+- 利用者への影響: 「更新する」を押して数ミリ秒以内に利用者が自分で読み直したときだけ。その読み直しには古い版の画面が出て、約30秒後に新しい SW が有効になる。もう一度開けば新しい版になる。データは消えない
+- 試験の期限: 通常は `ACTIVATE_DEADLINE_MS`（10秒）。CDP の `ServiceWorker.workerVersionUpdated` で古い SW の stopping→starting（起こし直し）を見た回だけ `ACTIVATE_DEADLINE_STALL_MS`（45秒＝待ち時間30秒＋余裕）で確かめる（UPD-007・UPD-015。update.e2e.test.js）
+- Chrome で直ったら: Dockerfile.test の `CHROME_VERSION` を上げたとき、UPD-015 の当たりの回が 10 秒以内に有効になるか、当たり（古い SW の起こし直し）が起きなくなって UPD-015 の「当たり1回以上」が落ちるようになっていれば、`ACTIVATE_DEADLINE_STALL_MS` を外して `ACTIVATE_DEADLINE_MS` に戻し、UPD-015 を「当たっても 10 秒以内」の試験に戻し、この節を書き換える
+
 **事前キャッシュ対象**
 
 ```

@@ -314,11 +314,24 @@ function showToast(text, type) {
     const el = document.getElementById('toast');
     document.getElementById('toast-text').textContent = text;
     el.className = 'toast ' + type;
+    placeToast();
     el.style.display = 'block';
     clearTimeout(_toastTimer);
     if (type !== 'error' && type !== 'info') {
         _toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3000);
     }
+}
+
+/**
+ * タブを切り替えたら（switchTab）、前の画面の知らせ（info）を閉じる。トーストはタブの並びのすぐ下に出るので、自動で消えない info
+ * （初回起動の「サンプルデータを読み込みました」・お知らせの「タップして確認」など）が残ると、次のタブの上端の操作（「棚卸を開始」など）を
+ * 覆う。お知らせは閉じても既読にならず、次に開いたときにまた出る。error（対処が要る知らせ）は残す。success は3秒で消えるので触らない
+ * （「全データを削除しました」のように、出した直後に画面がタブを切り替えるものがある）
+ */
+function closeStaleToast() {
+    const el = document.getElementById('toast');
+    if (!el || el.style.display !== 'block' || !el.classList.contains('info')) return;
+    el.style.display = 'none';
 }
 
 function initToast() {
@@ -400,6 +413,7 @@ function showConfirm(message, opts) {
 function switchTab(tabName) {
     if (!TAB_NAMES.includes(tabName)) tabName = 'dashboard';
     currentTab = tabName;
+    closeStaleToast();
 
     // Hide all tab contents
     document.querySelectorAll('.tab-content').forEach(el => {
@@ -2920,6 +2934,7 @@ function showNotificationToast(text) {
     const el = document.getElementById('toast');
     document.getElementById('toast-text').textContent = text;
     el.className = 'toast info clickable';
+    placeToast();
     el.style.display = 'block';
     clearTimeout(_toastTimer);
 
@@ -2993,22 +3008,23 @@ function showUpdateBanner() {
     placeToast();
 }
 
-/** 更新のバナーとトーストの間をあける幅（px） */
-const TOAST_GAP_BELOW_BANNER_PX = 8;
+/** 上に止めた枠（.app-top: 題名・更新の案内・タブの並び）とトーストの間をあける幅（px） */
+const TOAST_GAP_BELOW_TOP_PX = 8;
 
 /**
- * 更新のバナーが出ている間は、トーストをバナーの下へずらす。
- * トーストはバナーより上に重なり、上端の位置もバナーと重なるので、そのままだと「更新する」を覆う。
- * お知らせのトーストは自動で消えず、押すとお知らせを開いてトーストを閉じるだけなので、
- * バナーを押したつもりで読み直さなかった（smrm の本番 2026-12-07 と同じ形）。バナーが隠れていれば CSS の位置に戻す
+ * トーストを、上に止めた枠（.app-top）の下端から少し下へ置く。枠は sticky で常に上端にあるので、スクロールしても位置は変わらない。
+ * 以前は CSS の固定の位置（上端から 16px）に出していたので、題名とタブの並びに重なり、初回起動の「サンプルデータを読み込みました」
+ * （自動で消えない）が出ている間、スマホ幅ではタブがほとんど押せなかった（2026-12-08）。
+ * 更新の案内は枠の中にあるので、案内が出ていればトーストはその下に来る。トーストは案内より上に重なるので、案内に被さると
+ * 「更新する」を覆い、押してもお知らせが開くだけで読み直さなかった（smrm の本番 2026-12-07 と同じ形）。
+ * 枠の高さが変わる（案内が出る・消える、幅が変わって折り返す）たびに ResizeObserver から呼び直す
  */
 function placeToast() {
     const toast = document.getElementById('toast');
-    const banner = document.getElementById('update-banner');
-    if (!toast || !banner) return;
-    toast.style.top = banner.hidden
-        ? ''
-        : `${Math.ceil(banner.getBoundingClientRect().bottom) + TOAST_GAP_BELOW_BANNER_PX}px`;
+    const top = document.querySelector('.app-top');
+    if (!toast || !top) return;
+    const bottom = Math.max(0, Math.ceil(top.getBoundingClientRect().bottom));
+    toast.style.top = `${bottom + TOAST_GAP_BELOW_TOP_PX}px`;
 }
 
 function applyUpdate() {
@@ -3450,10 +3466,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const updateBanner = document.getElementById('update-banner');
     if (updateBanner) {
         updateBanner.addEventListener('click', applyUpdate);
-        // 画面の幅で文言が折り返してバナーの高さが変わったら、トーストの位置を合わせ直す
-        if (typeof ResizeObserver === 'function') {
-            new ResizeObserver(() => placeToast()).observe(updateBanner);
-        }
+    }
+    // 上の枠（題名・案内・タブの並び）の高さが変わったら（案内が出る・消える、幅で文言が折り返す）、トーストの位置を合わせ直す
+    const appTop = document.querySelector('.app-top');
+    if (appTop && typeof ResizeObserver === 'function') {
+        new ResizeObserver(() => placeToast()).observe(appTop);
     }
 
     const checkUpdateBtn = document.getElementById('check-update-btn');

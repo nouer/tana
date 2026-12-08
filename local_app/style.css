@@ -2368,6 +2368,7 @@ select {
     /* 出すときは showToast が display を入れる（初めは隠す。index.html の style 属性は CSP で使えない） */
     display: none;
     position: fixed;
+    /* 出すときに placeToast が上の枠（.app-top: 題名・更新の案内・タブの並び）の下へ置く。16px は置く前の仮の位置 */
     top: 16px;
     left: 50%;
     transform: translateX(-50%);
