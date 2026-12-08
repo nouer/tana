@@ -52,19 +52,13 @@
 </head>
 <body>
 
-  <!-- Toast notification -->
-  <div id="toast" class="toast">
-    <span id="toast-text"></span>
-    <button id="toast-close" class="toast-close">&times;</button>
-  </div>
-
   <!-- Scroll to top button -->
   <button id="scroll-top-btn" class="scroll-top-btn" type="button" aria-label="ページ上部へ戻る" title="トップへ戻る">▲</button>
 
   <!-- App info display -->
   <div id="app-info-display" class="app-info-display no-print"></div>
 
-  <!-- Header・更新の案内・メインタブ（.app-top ごと上に止める） -->
+  <!-- Header・更新の案内・メインタブ・トースト（.app-top ごと上に止める） -->
   <div class="app-top">
   <header class="app-header">
     <h1>Tana - 在庫管理</h1>
@@ -87,6 +81,12 @@
     <button type="button" class="tab-btn" data-tab="reports"><span class="tab-icon">&#x2261;</span>レポート</button>
     <button type="button" class="tab-btn" data-tab="settings"><span class="tab-icon">&#x2699;</span>設定</button>
   </nav>
+
+  <!-- Toast notification（タブの並びの下に流れの中の帯として出す。出ている間は枠が伸びて中身が下へずれる） -->
+  <div id="toast" class="toast">
+    <span id="toast-text"></span>
+    <button id="toast-close" class="toast-close">&times;</button>
+  </div>
   </div>
 
   <!-- ==================== Tab Contents ==================== -->

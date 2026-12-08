@@ -2283,10 +2283,10 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
                 expect({ width, top, ...(await hits()) }).toEqual({ width, top, ...expected });
             }
         }
-        // 案内が出ている間のトーストは、案内の下に出て「更新する」を覆わない（1b85b67 の placeToast）
+        // 案内が出ている間のトーストは、案内の下に出て「更新する」を覆わない（案内もトーストも .app-top の中の流れにあり、トーストはタブの並びの下。BUG-031）
         await page.setViewport({ width: 375, height: 640 });
         await page.evaluate(() => { window.scrollTo({ top: 0, behavior: 'instant' }); showToast('お知らせがあります', 'info'); });
-        // 出るときのアニメーション（上から 12px 下りる）が終わってから測る。幅が変わって案内の高さが変わった分は、ResizeObserver が合わせ直している
+        // 出るときのアニメーション（不透明度）が終わってから測る
         await page.waitForFunction(() => document.getElementById('toast').getAnimations().length === 0, { polling: 50 });
         const toast = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve({
             top: document.getElementById('toast').getBoundingClientRect().top,
@@ -2298,13 +2298,22 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
     });
 
     // 初回起動の「サンプルデータを読み込みました」（info・自動で消えない）は、上端から 16px の固定の位置に出ていたので、
-    // 題名とタブの並び（.app-top）に重なり、スマホ幅ではタブ5つ・PC 幅では「レポート」「設定」が押せなかった
-    test.each([[375, 667], [1280, 800]])('BUG-031: 幅 %dpx・初めて開いたときのトーストが題名・タブの並び・更新の案内に重ならず、タブが押せる（スクロールしても・案内が出ても）', async (width, height) => {
+    // 題名とタブの並び（.app-top）に重なり、スマホ幅ではタブ5つ・PC 幅では「レポート」「設定」が押せなかった。
+    // 次にタブの並びの下へ浮かせて出したら、今度は開いている画面の上端（棚卸の「新規棚卸を開始」など）を覆い、タブを切り替えたら
+    // 閉じることにしたので、お知らせを押さずにタブを変えた人は次の起動まで見られなかった（2026-12-08）。
+    // トーストは .app-top の中、タブの並びの下に流れの中の帯として出す。出ている間は枠が伸びて中身が下へずれ、何も覆わない
+    test.each([[375, 667], [1280, 800]])('BUG-031: 幅 %dpx・トーストは上の枠の中でタブの並びの下に出て、題名・タブ・案内・各タブの画面の上端の操作を覆わず、タブを切り替えても残る', async (width, height) => {
         await openFreshPage({ beforeLoad: p => p.setViewport({ width, height }) });
         await page.waitForFunction(() => /サンプルデータを読み込みました/.test(document.getElementById('toast-text').textContent)
             && getComputedStyle(document.getElementById('toast')).display === 'block', { polling: 100 });
-        /** トーストの矩形が .app-top の中の要素（題名・案内・タブの並び）と交わらず、各タブの真ん中がタブ自身に当たるか */
-        const check = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+        /** 2フレーム待ってから、ページの中で fn を回す（出るときのアニメーション・枠の伸びが描かれてから測る） */
+        const measure = async (fn, ...args) => {
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            return page.evaluate(fn, ...args);
+        };
+        const settle = () => page.waitForFunction(() => document.getElementById('toast').getAnimations().length === 0, { polling: 50 });
+        /** トーストが .app-top の中でタブの並びの下にあり、題名・案内・タブの並びと交わらず、各タブの真ん中がタブ自身に当たるか */
+        const checkTop = () => measure(() => {
             const toast = document.getElementById('toast');
             const t = toast.getBoundingClientRect();
             const overlaps = (el) => {
@@ -2323,45 +2332,61 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
                 tabs[btn.dataset.tab] = !!got && (got === btn || btn.contains(got)) ? 'ok' : (got ? (got.id || got.className || got.tagName) : 'なし');
             }
             nav.scrollLeft = 0;
-            resolve({
+            return {
                 shown: getComputedStyle(toast).display === 'block' && t.height > 0,
+                inAppTop: document.querySelector('.app-top').contains(toast),
+                belowNav: t.top >= Math.floor(nav.getBoundingClientRect().bottom),
                 header: overlaps(document.querySelector('.app-header')),
                 banner: overlaps(document.getElementById('update-banner')),
                 nav: overlaps(nav),
-                appTop: overlaps(document.querySelector('.app-top')),
                 ...tabs
-            });
-        }))));
-        const expected = { shown: true, header: false, banner: false, nav: false, appTop: false,
+            };
+        });
+        const expectedTop = { shown: true, inAppTop: true, belowNav: true, header: false, banner: false, nav: false,
             dashboard: 'ok', products: 'ok', transactions: 'ok', inventory: 'ok', reports: 'ok', settings: 'ok' };
-        // 出るときのアニメーション（上から 12px 下りる）が終わってから測る
-        const settle = () => page.waitForFunction(() => document.getElementById('toast').getAnimations().length === 0, { polling: 50 });
         await settle();
-        expect({ width, at: '開いた直後', ...(await check()) }).toEqual({ width, at: '開いた直後', ...expected });
+        expect({ width, at: '開いた直後', ...(await checkTop()) }).toEqual({ width, at: '開いた直後', ...expectedTop });
         const max = await page.evaluate(() => document.scrollingElement.scrollHeight - window.innerHeight);
         await page.evaluate(y => window.scrollTo({ top: y, behavior: 'instant' }), max);
-        expect({ width, at: '下までスクロール', ...(await check()) }).toEqual({ width, at: '下までスクロール', ...expected });
+        expect({ width, at: '下までスクロール', ...(await checkTop()) }).toEqual({ width, at: '下までスクロール', ...expectedTop });
         await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
-        // 更新の案内が出たら、トーストは案内とタブの並びの下へ動く（案内の「更新する」も押せる）
+        // 更新の案内が出ても、案内の「更新する」は押せ、トーストはタブの並びの下のまま
         await page.evaluate(() => showUpdateBanner());
-        expect({ width, at: '案内が出た', ...(await check()) }).toEqual({ width, at: '案内が出た', ...expected });
-        const hit = await page.evaluate(() => {
+        expect({ width, at: '案内が出た', ...(await checkTop()) }).toEqual({ width, at: '案内が出た', ...expectedTop });
+        expect(await page.evaluate(() => {
             const r = document.getElementById('update-btn').getBoundingClientRect();
             return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === document.getElementById('update-btn');
-        });
-        expect(hit).toBe(true);
-        // 別のトースト（保存など）も同じ位置に出る
+        })).toBe(true);
+        // 一番背の高い形（案内＋長い知らせ）でも、上の枠が画面の4割を超えず、中身が見える
+        const topShare = await measure(() => document.querySelector('.app-top').getBoundingClientRect().bottom / window.innerHeight);
+        expect(topShare).toBeLessThanOrEqual(0.4);
         await page.evaluate(() => {
             const banner = document.getElementById('update-banner');
             banner.hidden = true;
             banner.classList.remove('visible');
-            showToast('保存しました', 'success');
         });
-        await settle();
-        expect({ width, at: '別のトースト', ...(await check()) }).toEqual({ width, at: '別のトースト', ...expected });
-        // トーストはタブの並びのすぐ下に出るので、タブを押したら前の画面の info は閉じ、次のタブの上端（「棚卸を開始」）を覆わない。
-        // error は対処が要るので残す
-        const toastShown = () => page.evaluate(() => getComputedStyle(document.getElementById('toast')).display === 'block');
+
+        /** 開いている画面の上端にある操作（最初に見えるボタン・入力・リンク・押せる行）の真ん中がその操作に当たり、トーストと交わらないか */
+        const checkTabTop = (tab) => measure((t) => {
+            const section = document.getElementById(`tab-${t}`);
+            const toastRect = document.getElementById('toast').getBoundingClientRect();
+            const target = [...section.querySelectorAll('button, input, select, textarea, a[href], .clickable-item')].find(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && getComputedStyle(el).position !== 'fixed' && getComputedStyle(el).visibility !== 'hidden';
+            });
+            if (!target) return 'なし';
+            const r = target.getBoundingClientRect();
+            if (r.bottom > window.innerHeight) return `${target.id || target.textContent.trim()} が画面の外（${Math.round(r.top)}）`;
+            const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            const covered = toastRect.left < r.right && r.left < toastRect.right && toastRect.top < r.bottom && r.top < toastRect.bottom;
+            return !!got && (got === target || target.contains(got)) && !covered
+                ? 'ok' : `${target.id || target.textContent.trim()} は ${got ? (got.id || got.className || got.tagName) : 'なし'}`;
+        }, tab);
+        const toastState = () => page.evaluate(() => ({
+            shown: getComputedStyle(document.getElementById('toast')).display === 'block',
+            text: document.getElementById('toast-text').textContent
+        }));
+        /** 本物のクリックでタブを押す（タブは横に流れるので、並びの真ん中へ寄せてから） */
         const pressTab = async (tab) => {
             await page.evaluate(t => {
                 const nav = document.getElementById('main-tab-nav');
@@ -2370,32 +2395,65 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
                 nav.scrollLeft += (b.left + b.width / 2) - (n.left + n.width / 2);
             }, tab);
             await page.click(`#main-tab-nav [data-tab="${tab}"]`);
+            await page.waitForFunction(t => !document.getElementById(`tab-${t}`).hidden, { polling: 50 }, tab);
+            await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
         };
-        await page.evaluate(() => showToast('サンプルデータを読み込みました。ご自身のデータで始める場合は、設定タブの「全データ削除」からリセットできます。', 'info'));
+        const order = ['products', 'transactions', 'inventory', 'reports', 'settings', 'dashboard'];
+        const allOk = Object.fromEntries(order.map(t => [t, 'ok']));
+        // 長い知らせ（スマホ幅で3行になる）が出たまま、全部のタブを回る。どのタブでも知らせは残り、上端の操作を覆わない
+        const sample = 'サンプルデータを読み込みました。ご自身のデータで始める場合は、設定タブの「全データ削除」からリセットできます。';
+        await page.evaluate(s => showToast(s, 'info'), sample);
+        await settle();
+        const sampleSeen = {};
+        for (const tab of order) {
+            await pressTab(tab);
+            const st = await toastState();
+            sampleSeen[tab] = st.shown && st.text === sample ? await checkTabTop(tab) : `知らせが消えた（${st.text}）`;
+        }
+        expect({ width, toast: '長い知らせ', ...sampleSeen }).toEqual({ width, toast: '長い知らせ', ...allOk });
+        // 棚卸の「新規棚卸を開始」は名指しでも見る（以前覆われて E2E-CNT-001・WF-UC5 が落ちた）
         await pressTab('inventory');
-        await page.waitForFunction(() => !document.getElementById('tab-inventory').hidden, { polling: 50 });
-        expect(await toastShown()).toBe(false);
-        expect(await page.evaluate(() => {
+        expect(await measure(() => {
             const btn = document.getElementById('start-count-btn');
             const r = btn.getBoundingClientRect();
             const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
             return !!got && (got === btn || btn.contains(got));
         })).toBe(true);
-        // お知らせ（押すと開く info）も閉じる。閉じても既読にはならない
-        await page.evaluate(() => showNotificationToast('開発元からのお知らせがあります。タップして確認'));
-        await pressTab('reports');
-        expect(await toastShown()).toBe(false);
+        // お知らせ（押すと開く info）も、タブを切り替えても残り、既読にならない。押せば開く
+        const hashBefore = await page.evaluate(() => getSetting('notification_hash'));
+        await page.evaluate(() => {
+            window.__opened = [];
+            window.open = (url) => { window.__opened.push(String(url)); return null; };
+            _pendingNotificationHash = 'e2e-unread-notice';
+            showNotificationToast('開発元からのお知らせがあります。タップして確認');
+        });
+        await settle();
+        const noticeSeen = {};
+        for (const tab of order) {
+            await pressTab(tab);
+            const st = await toastState();
+            noticeSeen[tab] = st.shown && /お知らせ/.test(st.text) ? await checkTabTop(tab) : `お知らせが消えた（${st.text}）`;
+        }
+        expect({ width, toast: 'お知らせ', ...noticeSeen }).toEqual({ width, toast: 'お知らせ', ...allOk });
+        expect(await page.evaluate(() => window.__opened)).toEqual([]);
+        expect(await page.evaluate(() => getSetting('notification_hash'))).toEqual(hashBefore);
+        await page.click('#toast-text');
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('toast')).display === 'none', { polling: 50 });
+        expect(await page.evaluate(() => window.__opened)).toEqual(['/notify.html']);
+        // error もタブを切り替えても残る。success は3秒で消える
         await page.evaluate(() => showToast('保存に失敗しました', 'error'));
-        await pressTab('dashboard');
-        expect(await toastShown()).toBe(true);
+        await pressTab('products');
+        expect(await toastState()).toEqual({ shown: true, text: '保存に失敗しました' });
+        await page.evaluate(() => showToast('保存しました', 'success'));
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('toast')).display === 'none', { polling: 100, timeout: 6000 });
     });
 
-    // お知らせのトーストの「押すと開く」処理は、本文を押したときしか外れていなかった。タブの切り替え（closeStaleToast）や × で閉じた後に
+    // お知らせのトーストの「押すと開く」処理は、本文を押したときしか外れていなかった。別のトーストに置き換わった後や × で閉じた後に
     // 出した別のトースト（保存の成功・エラー）を押すと、お知らせのページが開いて既読になり、エラーも消えた（codex レビュー R1-1）
     test.each([
-        ['タブの切り替えで閉じる', 'error', '保存に失敗しました'],
-        ['× で閉じる', 'success', '保存しました'],
-    ])('BUG-032: お知らせのトーストを%s→別のトースト（%s）の本文を押しても、お知らせは開かず既読にならない', async (how, type, text) => {
+        ['閉じずに', 'error', '保存に失敗しました'],
+        ['× で閉じてから', 'success', '保存しました'],
+    ])('BUG-032: お知らせのトーストを%s別のトースト（%s）に置き換えて本文を押しても、お知らせは開かず既読にならない', async (how, type, text) => {
         await openFreshPage();
         await page.evaluate(() => {
             window.__opened = [];
@@ -2406,12 +2464,10 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
             _pendingNotificationHash = 'e2e-unread-notice';
             showNotificationToast('開発元からのお知らせがあります。タップして確認');
         });
-        if (how === '× で閉じる') {
+        if (how === '× で閉じてから') {
             await page.click('#toast-close');
-        } else {
-            await page.click('#main-tab-nav [data-tab="products"]');
+            expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('none');
         }
-        expect(await page.evaluate(() => getComputedStyle(document.getElementById('toast')).display)).toBe('none');
         await page.evaluate((t, ty) => showToast(t, ty), text, type);
         await page.waitForFunction(() => document.getElementById('toast').getAnimations().length === 0, { polling: 50 });
         await page.click('#toast-text');

@@ -672,11 +672,13 @@ describeE2E('アップデート（古い版→新しい版）E2E', () => {
         expect(await openPaths()).not.toContain('/notify.html');
         await expectFullyNew(page, nextDir, APP_DIR);
         expect(await transactionCount(page)).toBe(count);
-        // 案内が消えたら、トーストは題名・タブの並び（.app-top）のすぐ下に戻る（placeToast。BUG-031）
+        // 次の版でも、トーストは上の枠（.app-top）の中、タブの並びの下に出る（BUG-031）
         await page.evaluate(() => showToast('保存しました', 'success'));
         expect(await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(
-            parseFloat(document.getElementById('toast').style.top) - document.querySelector('.app-top').getBoundingClientRect().bottom))))))
-            .toBeGreaterThanOrEqual(0);
+            document.querySelector('.app-top').contains(document.getElementById('toast'))
+            && document.getElementById('toast').getBoundingClientRect().top
+                >= Math.floor(document.getElementById('main-tab-nav').getBoundingClientRect().bottom)))))))
+            .toBe(true);
     });
 
     test('UPD-010: 開いたままの画面に戻る（visibilitychange で表示）と更新を確かめ、バナーが出る', async () => {
