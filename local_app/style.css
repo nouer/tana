@@ -94,7 +94,9 @@ ul, ol {
     position: fixed;
     top: 6px;
     right: 10px;
-    z-index: 9999;
+    /* 題名の帯（.app-top: 100）より手前、窓（.overlay: 1500〜2000）より奥。以前は 9999 で、窓を開いても見出しの右上に
+       重なった（2026-12-08。BUG-038） */
+    z-index: 101;
     font-size: 0.75em;
     color: rgba(255, 255, 255, 0.85);
     text-align: right;

@@ -24,6 +24,7 @@
 - タイトル: 「Tana - 在庫管理」（font-size: 17px、font-weight: 700、letter-spacing: -0.01em）
 - サブタイトル: `display: none` で非表示
 - 「使い方」リンク（`#header-manual-link`）: ヘッダー右端に配置し、`/manual.html` を別タブで開く（`target="_blank" rel="noopener"`）。右上の Build 表示と重ならないよう、ヘッダー内で下寄せにする（`align-self: flex-end`）
+- 右上の Build 表示（`#app-info-display`）: `position: fixed; top: 6px; right: 10px; z-index: 101; pointer-events: none`。題名の帯（`.app-top`: z-index 100）より手前、窓（`.overlay`: 1500〜2000）より奥に描く。窓を開いている間は窓の背景の奥になり、窓の見出しに重ならない。以前は z-index 9999 で、7つの窓のどれを開いても見出しの右上（数量入力の題名の行・スキャンの閉じるボタンの横など）に重なった（2026-12-08。BUG-038）
 
 ### 1.2 メインタブナビゲーション
 

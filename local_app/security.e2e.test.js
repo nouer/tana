@@ -2744,6 +2744,37 @@ describeE2E('セキュリティ・不具合修正 E2E', () => {
         expect((await bandSeen()).place).toBe('app-top');
     });
 
+    // 右上の版の表示（#app-info-display: Build …）は z-index 9999 で、窓（.overlay: 1500〜2000）を開いても窓の上に出て、
+    // 見出しの右上（数量入力の題名の行・スキャンの閉じるボタンの横）に重なった。窓より奥（.app-top より手前）へ下げる
+    test.each([[375, 667], [1280, 800]])('BUG-038: 幅 %dpx・7つの窓のどれを開いても、版の表示が窓の上に出ない（窓が無いときは見出しの上に出る）', async (width, height) => {
+        await openFreshPage({ beforeLoad: p => p.setViewport({ width, height }) });
+        await page.waitForFunction(() => document.getElementById('app-info-display').textContent.trim() !== '', { polling: 100 });
+        /** 版の表示の真ん中に何が描かれているか。表示は押す操作を通す（pointer-events: none）ので、一時的に押せる形にして重なり順を見る */
+        const atInfo = () => page.evaluate(() => {
+            const info = document.getElementById('app-info-display');
+            info.style.pointerEvents = 'auto';
+            const r = info.getBoundingClientRect();
+            const got = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            info.style.pointerEvents = '';
+            if (!got) return 'なし';
+            if (info.contains(got)) return 'info';
+            const overlay = got.closest('.overlay');
+            return overlay ? overlay.id : (got.closest('.app-top') ? 'app-top' : (got.id || got.className || got.tagName));
+        });
+        // 窓が無いときは、これまでどおり題名の帯の上に見える
+        expect(await atInfo()).toBe('info');
+        const overlays = await page.evaluate(() => [...document.querySelectorAll('.overlay')].map(o => o.id));
+        expect(overlays.length).toBe(7);
+        const seen = {};
+        for (const id of overlays) {
+            await page.evaluate(i => { document.getElementById(i).hidden = false; }, id);
+            seen[id] = await atInfo();
+            await page.evaluate(i => { document.getElementById(i).hidden = true; }, id);
+        }
+        expect({ width, ...seen }).toEqual({ width, ...Object.fromEntries(overlays.map(i => [i, i])) });
+        expect(await atInfo()).toBe('info');
+    });
+
     test('SVL-001: 在庫一覧の在庫金額の列（DB から計算した値・並べ替えと一致・マイナスと単価なし・スマホ幅・印刷）', async () => {
         const TanaCalc = require('./tana.calc.js');
         await openFreshPage({ empty: true });
